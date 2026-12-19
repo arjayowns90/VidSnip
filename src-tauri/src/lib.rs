@@ -4,7 +4,7 @@ pub mod hotkey;
 pub mod monitors;
 pub mod recorder;
 
-use monitors::{query_desktop_layout, resolve_capture_target, DesktopLayout, Rect};
+use monitors::{query_desktop_layout, resolve_capture_target, DesktopLayout, MonitorInfo, Rect};
 use recorder::{detect_best_encoder, export_gif, find_ffmpeg, ActiveRecording};
 use serde::{Deserialize, Serialize};
 use std::fs::OpenOptions;
@@ -47,17 +47,26 @@ fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, 
     ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
 }
 
-/// Compute a toolbar position strictly OUTSIDE `norm` when possible (above -> below -> right -> left),
-/// returning `(x, y, overlaps_capture)`.
+/// Compute a toolbar position strictly OUTSIDE `norm` when possible:
+/// 1) above -> below -> right -> left on the target monitor,
+/// 2) else on any adjacent monitor (near the shared edge at the top) so full-screen recordings
+///    on multi-monitor rigs keep live Pause/Stop controls visible with ZERO UI inside the capture,
+/// 3) else top-center of the target monitor with `overlaps = true` (single-monitor full-screen).
 fn place_toolbar_outside(
     norm: &Rect,
     tb_w: i32,
     tb_h: i32,
-    mx: i32,
-    my: i32,
-    mw: i32,
-    mh: i32,
+    target_idx: u32,
+    monitors: &[MonitorInfo],
 ) -> (i32, i32, bool) {
+    let target_mon = monitors
+        .iter()
+        .find(|m| m.index == target_idx)
+        .or_else(|| monitors.first());
+    let (mx, my, mw, mh) = target_mon
+        .map(|m| (m.x, m.y, m.width as i32, m.height as i32))
+        .unwrap_or((0, 0, 1920, 1080));
+
     let nw = norm.width as i32;
     let nh = norm.height as i32;
     let ideal_x = (norm.x + (nw - tb_w) / 2).clamp(mx + 8, (mx + mw - tb_w - 8).max(mx + 8));
@@ -92,7 +101,35 @@ fn place_toolbar_outside(
             return (x, y, false);
         }
     }
-    // 5. Capture fills entire monitor: show at top while picking options, then auto-hide during recording!
+    // 5. Full-monitor capture on a multi-monitor setup: park controls on an adjacent monitor
+    //    near the shared edge so Play/Pause/Stop stay live and clickable with ZERO capture overlap!
+    for m in monitors {
+        if m.index == target_idx {
+            continue;
+        }
+        let omx = m.x;
+        let omy = m.y;
+        let omw = m.width as i32;
+        let omh = m.height as i32;
+        if omw < tb_w + 16 || omh < tb_h + 16 {
+            continue;
+        }
+        // Anchor near the side closest to the captured monitor so the mouse barely has to travel.
+        let x = if omx + omw <= norm.x {
+            // Other monitor is to the LEFT of capture -> align near its right edge
+            (omx + omw - tb_w - 16).max(omx + 8)
+        } else if omx >= norm.x + nw {
+            // Other monitor is to the RIGHT of capture -> align near its left edge
+            omx + 16
+        } else {
+            (omx + (omw - tb_w) / 2).clamp(omx + 8, (omx + omw - tb_w - 8).max(omx + 8))
+        };
+        let y = omy + 18;
+        if !rects_overlap(x, y, tb_w, tb_h, norm.x, norm.y, nw, nh) {
+            return (x, y, false);
+        }
+    }
+    // 6. Single-monitor full-screen capture: show at top while picking options, auto-hide during rec.
     (ideal_x, my + 12, true)
 }
 
@@ -142,7 +179,43 @@ fn acquire_single_instance_mutex() -> bool {
     true
 }
 
-/// Keep floating border & pill pinned above other windows (including video players) without stealing focus!
+/// Apply WS_EX_TOOLWINDOW | WS_EX_TOPMOST (and optional WS_EX_NOACTIVATE) so clicking the desktop,
+/// taskbar, or any app behind the snip NEVER hides, minimizes, or buries the border/toolbar!
+#[cfg(windows)]
+fn apply_floating_tool_style(win: &tauri::WebviewWindow, no_activate: bool) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetWindowLongW, SetWindowLongW, SetWindowPos, GWL_EXSTYLE, HWND_TOPMOST, SWP_FRAMECHANGED,
+        SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    };
+
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0);
+        unsafe {
+            let mut ex = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+            ex = (ex & !WS_EX_APPWINDOW.0) | WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0;
+            if no_activate {
+                ex |= WS_EX_NOACTIVATE.0;
+            }
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, ex as i32);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+            );
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_floating_tool_style(_win: &tauri::WebviewWindow, _no_activate: bool) {}
+
+/// Keep floating border & pill pinned above other windows (including desktop & video players) without stealing focus!
 #[cfg(windows)]
 fn pin_topmost_no_activate(win: &tauri::WebviewWindow) {
     use windows::Win32::Foundation::HWND;
@@ -208,7 +281,8 @@ fn show_toast(app: &AppHandle, title: &str, subtitle: &str, is_error: bool) {
             }),
         );
         let _ = tw.show();
-        let _ = tw.set_always_on_top(true);
+        apply_floating_tool_style(&tw, true);
+        pin_topmost_no_activate(&tw);
 
         let app_clone = app.clone();
         std::thread::spawn(move || {
@@ -232,6 +306,7 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
     };
     let opts = state.options.lock().unwrap().clone();
     *state.selected_rect.lock().unwrap() = None;
+    let _ = app.emit("recording-stopped", serde_json::json!({}));
     hide_capture_chrome(&app);
 
     let Some(rec) = rec else {
@@ -385,6 +460,7 @@ fn get_desktop_layout(state: State<AppState>) -> DesktopLayout {
 fn cancel_selection(app: AppHandle, state: State<AppState>) {
     log_line("cancel_selection");
     *state.selected_rect.lock().unwrap() = None;
+    let _ = app.emit("recording-stopped", serde_json::json!({}));
     hide_capture_chrome(&app);
 }
 
@@ -428,27 +504,20 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
             serde_json::json!({ "recording": false, "paused": false }),
         );
         let _ = bw.show();
-        let _ = bw.set_always_on_top(true);
+        apply_floating_tool_style(&bw, true);
         pin_topmost_no_activate(&bw);
     }
 
-    // Thin compact bar strictly OUTSIDE the selection box (above -> below -> right -> left);
-    // if full-screen capture leaves no outside room, auto-hides the instant recording starts so
-    // ZERO UI and ZERO black box ever appear inside the captured video!
+    // Thin compact bar strictly OUTSIDE the selection box (same monitor -> adjacent monitor);
+    // only falls back to auto-hiding during recording on single-monitor full-screen captures!
     let opts = state.options.lock().unwrap().clone();
     if let Some(tb) = app.get_webview_window("toolbar") {
         let sf = tb.scale_factor().unwrap_or(1.0);
         let tb_w = (700.0 * sf).round() as i32;
         let tb_h = (56.0 * sf).round() as i32;
-        let mon = layout
-            .monitors
-            .get(target.output_idx as usize)
-            .or_else(|| layout.monitors.first());
-        let (mx, my, mw, mh) = mon
-            .map(|m| (m.x, m.y, m.width as i32, m.height as i32))
-            .unwrap_or((0, 0, 1920, 1080));
 
-        let (tb_x, tb_y, overlaps) = place_toolbar_outside(&norm, tb_w, tb_h, mx, my, mw, mh);
+        let (tb_x, tb_y, overlaps) =
+            place_toolbar_outside(&norm, tb_w, tb_h, target.output_idx, &layout.monitors);
         state
             .toolbar_overlaps_capture
             .store(overlaps, Ordering::SeqCst);
@@ -464,7 +533,7 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
         );
         let _ = tb.show();
         let _ = tb.set_size(LogicalSize::new(700.0, 56.0));
-        let _ = tb.set_always_on_top(true);
+        apply_floating_tool_style(&tb, false);
         pin_topmost_no_activate(&tb);
         let _ = tb.set_focus();
     }
@@ -516,9 +585,9 @@ async fn start_recording(
     let pc = options.pc_audio;
     let mic = options.mic_audio;
 
-    // If the toolbar overlaps the capture area (e.g. full-screen capture), hide it cleanly BEFORE
-    // starting FFmpeg so zero UI and zero black rectangle ever appear in the video!
-    if state.toolbar_overlaps_capture.load(Ordering::SeqCst) {
+    // Only hide toolbar/border on single-monitor full-screen capture where no outside space exists.
+    let hid_for_fullscreen = state.toolbar_overlaps_capture.load(Ordering::SeqCst);
+    if hid_for_fullscreen {
         if let Some(tb) = app.get_webview_window("toolbar") {
             let _ = tb.hide();
         }
@@ -538,6 +607,17 @@ async fn start_recording(
         Ok(r) => r,
         Err(e) => {
             log_line(&format!("start_recording: ERROR {e}"));
+            // Never leave the user stranded with a vanished UI if startup fails!
+            if hid_for_fullscreen {
+                if let Some(bw) = app.get_webview_window("border") {
+                    let _ = bw.show();
+                    pin_topmost_no_activate(&bw);
+                }
+                if let Some(tb) = app.get_webview_window("toolbar") {
+                    let _ = tb.show();
+                    pin_topmost_no_activate(&tb);
+                }
+            }
             show_toast(&app, "Could not start recording", &e, true);
             return Err(e);
         }
@@ -548,6 +628,15 @@ async fn start_recording(
         rec.encoder, rec.pc_audio_enabled, rec.mic_audio_enabled
     ));
     *state.active.lock().unwrap() = Some(rec);
+
+    if hid_for_fullscreen {
+        show_toast(
+            &app,
+            "Recording full screen",
+            "Press Win + Shift + R to stop & copy",
+            false,
+        );
+    }
 
     let _ = app.emit(
         "border-state",
@@ -590,6 +679,7 @@ fn discard_recording(app: AppHandle, state: State<AppState>) {
         std::thread::spawn(move || rec.discard());
     }
     *state.selected_rect.lock().unwrap() = None;
+    let _ = app.emit("recording-stopped", serde_json::json!({}));
     hide_capture_chrome(&app);
 }
 
@@ -677,4 +767,42 @@ pub fn run() {
         })
         .run(tauri::generate_context!())
         .expect("error while running VidSnip");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fullscreen_toolbar_spills_onto_adjacent_monitor_without_overlap() {
+        let mons = vec![
+            MonitorInfo {
+                index: 0, hmonitor: 1, name: "DISPLAY1".into(),
+                x: 0, y: 0, width: 5120, height: 1440,
+                primary: true, hdr_enabled: true, sdr_white_nits: 200.0,
+            },
+            MonitorInfo {
+                index: 1, hmonitor: 2, name: "DISPLAY2".into(),
+                x: -1080, y: 0, width: 1080, height: 1920,
+                primary: false, hdr_enabled: false, sdr_white_nits: 80.0,
+            },
+        ];
+        let full = Rect { x: 0, y: 0, width: 5120, height: 1440 };
+        let (x, y, overlaps) = place_toolbar_outside(&full, 700, 56, 0, &mons);
+        assert!(!overlaps, "must place controls on adjacent monitor without overlapping capture");
+        assert!(x >= -1080 && x + 700 <= 0, "expected toolbar inside DISPLAY2, got x={x}");
+        assert_eq!(y, 18);
+    }
+
+    #[test]
+    fn single_monitor_fullscreen_flags_overlap_cleanly() {
+        let mons = vec![MonitorInfo {
+            index: 0, hmonitor: 1, name: "DISPLAY1".into(),
+            x: 0, y: 0, width: 5120, height: 1440,
+            primary: true, hdr_enabled: true, sdr_white_nits: 200.0,
+        }];
+        let full = Rect { x: 0, y: 0, width: 5120, height: 1440 };
+        let (_x, _y, overlaps) = place_toolbar_outside(&full, 700, 56, 0, &mons);
+        assert!(overlaps);
+    }
 }

@@ -13,6 +13,7 @@ pub struct Rect {
 #[serde(rename_all = "camelCase")]
 pub struct MonitorInfo {
     pub index: u32,
+    pub hmonitor: u64,
     pub name: String,
     pub x: i32,
     pub y: i32,
@@ -41,6 +42,8 @@ pub struct DesktopLayout {
     pub virtual_y: i32,
     pub virtual_width: u32,
     pub virtual_height: u32,
+    pub cursor_x: i32,
+    pub cursor_y: i32,
     pub monitors: Vec<MonitorInfo>,
     pub windows: Vec<WindowRectInfo>,
 }
@@ -48,6 +51,9 @@ pub struct DesktopLayout {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureTarget {
     pub output_idx: u32,
+    pub hmonitor: u64,
+    pub monitor_width: u32,
+    pub monitor_height: u32,
     pub local_x: u32,
     pub local_y: u32,
     pub abs_x: i32,
@@ -102,6 +108,9 @@ pub fn resolve_capture_target(sel: &Rect, monitors: &[MonitorInfo]) -> Result<Ca
         let h = (sel.height & !1).max(16);
         return Ok(CaptureTarget {
             output_idx: mon.index,
+            hmonitor: mon.hmonitor,
+            monitor_width: mon.width,
+            monitor_height: mon.height,
             local_x: 0,
             local_y: 0,
             abs_x: sel.x,
@@ -132,6 +141,9 @@ pub fn resolve_capture_target(sel: &Rect, monitors: &[MonitorInfo]) -> Result<Ca
 
     Ok(CaptureTarget {
         output_idx: mon.index,
+        hmonitor: mon.hmonitor,
+        monitor_width: mon.width,
+        monitor_height: mon.height,
         local_x: (x0 - mon.x) as u32,
         local_y: (y0 - mon.y) as u32,
         abs_x: x0,
@@ -245,7 +257,7 @@ fn query_hdr_info_by_device() -> std::collections::HashMap<String, (bool, f32)> 
 pub fn query_desktop_layout() -> DesktopLayout {
     use std::ffi::c_void;
     use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
@@ -253,9 +265,10 @@ pub fn query_desktop_layout() -> DesktopLayout {
         EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFOEXW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetSystemMetrics, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
-        IsIconic, IsWindowVisible, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-        SM_YVIRTUALSCREEN,
+        EnumWindows, GetCursorPos, GetSystemMetrics, GetWindowLongW, GetWindowRect,
+        GetWindowTextLengthW, GetWindowTextW, IsIconic, IsWindowVisible, GWL_EXSTYLE,
+        SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
+        WS_EX_TOOLWINDOW,
     };
 
     const MONITORINFOF_PRIMARY: u32 = 1;
@@ -287,6 +300,7 @@ pub fn query_desktop_layout() -> DesktopLayout {
             let name = String::from_utf16_lossy(&raw_name);
             list.push(MonitorInfo {
                 index: list.len() as u32,
+                hmonitor: hmon.0 as usize as u64,
                 name,
                 x: r.left,
                 y: r.top,
@@ -355,8 +369,19 @@ pub fn query_desktop_layout() -> DesktopLayout {
         if got <= 0 {
             return BOOL(1);
         }
+        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        if (ex_style & WS_EX_TOOLWINDOW.0) != 0 {
+            return BOOL(1);
+        }
         let title = String::from_utf16_lossy(&buf[..got as usize]);
-        if title == "Program Manager" || title == "Windows Input Experience" {
+        if matches!(
+            title.as_str(),
+            "Program Manager"
+                | "Windows Input Experience"
+                | "Default IME"
+                | "MSCTFIME UI"
+                | "NVIDIA GeForce Overlay"
+        ) {
             return BOOL(1);
         }
         let mut rect = RECT::default();
@@ -393,11 +418,16 @@ pub fn query_desktop_layout() -> DesktopLayout {
         );
     }
 
+    let mut cur = POINT::default();
+    let _ = unsafe { GetCursorPos(&mut cur) };
+
     DesktopLayout {
         virtual_x: vx,
         virtual_y: vy,
         virtual_width: vw,
         virtual_height: vh,
+        cursor_x: cur.x,
+        cursor_y: cur.y,
         monitors,
         windows: ctx.0,
     }
@@ -410,8 +440,11 @@ pub fn query_desktop_layout() -> DesktopLayout {
         virtual_y: 0,
         virtual_width: 1920,
         virtual_height: 1080,
+        cursor_x: 960,
+        cursor_y: 540,
         monitors: vec![MonitorInfo {
             index: 0,
+            hmonitor: 0,
             name: "DISPLAY1".to_string(),
             x: 0,
             y: 0,
@@ -433,6 +466,7 @@ mod tests {
     fn maps_ultrawide_selection_with_even_dimensions() {
         let mons = vec![MonitorInfo {
             index: 0,
+            hmonitor: 1,
             name: "DISPLAY1".into(),
             x: 0,
             y: 0,
@@ -448,6 +482,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(t.output_idx, 0);
+        assert_eq!(t.hmonitor, 1);
+        assert_eq!(t.monitor_width, 5120);
+        assert_eq!(t.monitor_height, 1440);
         assert_eq!(t.local_x, 101);
         assert_eq!(t.local_y, 203);
         assert_eq!(t.width, 1280);
@@ -460,8 +497,8 @@ mod tests {
     #[test]
     fn detects_multi_monitor_span() {
         let mons = vec![
-            MonitorInfo { index: 0, name: "D1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true, hdr_enabled: true, sdr_white_nits: 200.0 },
-            MonitorInfo { index: 1, name: "D2".into(), x: 1920, y: 0, width: 1920, height: 1080, primary: false, hdr_enabled: false, sdr_white_nits: 80.0 },
+            MonitorInfo { index: 0, hmonitor: 1, name: "D1".into(), x: 0, y: 0, width: 1920, height: 1080, primary: true, hdr_enabled: true, sdr_white_nits: 200.0 },
+            MonitorInfo { index: 1, hmonitor: 2, name: "D2".into(), x: 1920, y: 0, width: 1920, height: 1080, primary: false, hdr_enabled: false, sdr_white_nits: 80.0 },
         ];
         let t = resolve_capture_target(
             &Rect { x: 1800, y: 100, width: 400, height: 300 },

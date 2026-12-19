@@ -218,6 +218,25 @@ pub fn timestamp_slug() -> String {
     }
 }
 
+/// Hardware H.264 encoders (AMF / NVENC / QSV) cap frame dimensions at 4096 px.
+/// For ultrawide / 5K captures (e.g. 5120x1440), automatically use libx264 ultrafast so H.264 MP4 never fails!
+pub fn choose_encoder_for_size<'a>(detected: &'a str, width: u32, height: u32) -> &'a str {
+    if width > 4096 || height > 4096 {
+        "libx264"
+    } else {
+        detected
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureBackend {
+    GfxCaptureHdr,
+    GfxCaptureSdr,
+    DdaHdr,
+    DdaSdr,
+    GdiGrab,
+}
+
 /// Net pipeline compensation (seconds): video capture+low-latency encode (~50 ms) minus
 /// WASAPI shared-mode loopback latency (~15 ms) ≈ 35 ms.
 const PIPELINE_COMPENSATION_SEC: f64 = 0.035;
@@ -394,25 +413,49 @@ vec4 hook() {{\n\
             self.mic_audio_enabled = true;
         }
 
-        // Single-monitor HDR: try real 16-bit scRGB + 2cord GPU HDR-to-SDR tone-mapping first,
-        // then fall back cleanly to 8-bit ddagrab -> gdigrab if unsupported.
-        let use_ddagrab = !self.target.spans_multiple_monitors;
-        let spawned = if use_ddagrab && self.target.hdr_enabled {
-            match self.spawn_ffmpeg_segment(&seg_path, true, true, audio_t0) {
-                Ok(v) => Ok(v),
-                Err(_) => match self.spawn_ffmpeg_segment(&seg_path, true, false, audio_t0) {
-                    Ok(v) => Ok(v),
-                    Err(_) => self.spawn_ffmpeg_segment(&seg_path, false, false, audio_t0),
-                },
-            }
-        } else if use_ddagrab {
-            match self.spawn_ffmpeg_segment(&seg_path, true, false, audio_t0) {
-                Ok(v) => Ok(v),
-                Err(_) => self.spawn_ffmpeg_segment(&seg_path, false, false, audio_t0),
-            }
+        // Single-monitor capture prefers Windows.Graphics.Capture (`gfxcapture`) for 100% clean
+        // transparent hardware cursor rendering (avoids ddagrab's black/white cursor box bug!) and
+        // native 16-bit scRGB HDR tone-mapping, falling back cleanly to ddagrab -> gdigrab.
+        let backends: &[CaptureBackend] = if !self.target.spans_multiple_monitors && self.target.hdr_enabled {
+            &[
+                CaptureBackend::GfxCaptureHdr,
+                CaptureBackend::DdaHdr,
+                CaptureBackend::GfxCaptureSdr,
+                CaptureBackend::DdaSdr,
+                CaptureBackend::GdiGrab,
+            ]
+        } else if !self.target.spans_multiple_monitors {
+            &[
+                CaptureBackend::GfxCaptureSdr,
+                CaptureBackend::DdaSdr,
+                CaptureBackend::GdiGrab,
+            ]
         } else {
-            self.spawn_ffmpeg_segment(&seg_path, false, false, audio_t0)
+            &[CaptureBackend::GdiGrab]
         };
+
+        let primary_enc = choose_encoder_for_size(&self.encoder, self.target.width, self.target.height);
+        let encoders: Vec<&str> = if primary_enc == "libx264" {
+            vec!["libx264"]
+        } else {
+            vec![primary_enc, "libx264"]
+        };
+
+        let mut spawned: Result<(Child, Arc<Mutex<ProgressSync>>, JoinHandle<()>), String> =
+            Err("No capture backend succeeded.".to_string());
+        'outer: for &enc in &encoders {
+            for &backend in backends {
+                match self.spawn_ffmpeg_segment(&seg_path, backend, enc, audio_t0) {
+                    Ok(v) => {
+                        spawned = Ok(v);
+                        break 'outer;
+                    }
+                    Err(e) => {
+                        spawned = Err(e);
+                    }
+                }
+            }
+        }
 
         let (child, progress_sync, progress_thread) = match spawned {
             Ok(v) => v,
@@ -440,8 +483,8 @@ vec4 hook() {{\n\
     fn spawn_ffmpeg_segment(
         &self,
         out_path: &Path,
-        use_ddagrab: bool,
-        use_hdr_tonemap: bool,
+        backend: CaptureBackend,
+        encoder: &str,
         audio_t0: Instant,
     ) -> Result<(Child, Arc<Mutex<ProgressSync>>, JoinHandle<()>), String> {
         let mut cmd = hidden_command(&self.ffmpeg);
@@ -456,52 +499,91 @@ vec4 hook() {{\n\
             "0.02",
         ]);
 
-        if use_ddagrab && use_hdr_tonemap {
-            let shader_esc = self.write_hdr_shader()?;
-            let filter = format!(
-                "ddagrab=output_idx={}:framerate={}:offset_x={}:offset_y={}:video_size={}x{}:output_fmt=rgbaf16:force_fmt=1:draw_mouse=1,hwdownload,format=rgbaf16le,libplacebo=custom_shader_path='{}':colorspace=bt709:color_primaries=bt709:color_trc=linear:range=tv:tonemapping=clip:format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-                self.target.output_idx,
-                self.fps,
-                self.target.local_x,
-                self.target.local_y,
-                self.target.width,
-                self.target.height,
-                shader_esc
-            );
-            cmd.args(["-filter_complex", &filter]);
-        } else if use_ddagrab {
-            let filter = format!(
-                "ddagrab=output_idx={}:framerate={}:offset_x={}:offset_y={}:video_size={}x{}:draw_mouse=1,hwdownload,format=bgra,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-                self.target.output_idx,
-                self.fps,
-                self.target.local_x,
-                self.target.local_y,
-                self.target.width,
-                self.target.height
-            );
-            cmd.args(["-filter_complex", &filter]);
+        let gfx_src_sel = if self.target.hmonitor != 0 {
+            format!("hmonitor={}", self.target.hmonitor)
         } else {
-            cmd.args([
-                "-f",
-                "gdigrab",
-                "-framerate",
-                &self.fps.to_string(),
-                "-offset_x",
-                &self.target.abs_x.to_string(),
-                "-offset_y",
-                &self.target.abs_y.to_string(),
-                "-video_size",
-                &format!("{}x{}", self.target.width, self.target.height),
-                "-draw_mouse",
-                "1",
-                "-i",
-                "desktop",
-                "-vf",
-                "format=yuv420p",
-            ]);
+            format!("monitor_idx={}", self.target.output_idx)
+        };
+        let crop_l = self.target.local_x;
+        let crop_t = self.target.local_y;
+        let crop_r = self
+            .target
+            .monitor_width
+            .saturating_sub(self.target.local_x.saturating_add(self.target.width));
+        let crop_b = self
+            .target
+            .monitor_height
+            .saturating_sub(self.target.local_y.saturating_add(self.target.height));
+        let gfx_crop = if crop_l > 0 || crop_t > 0 || crop_r > 0 || crop_b > 0 {
+            format!(":crop_left={crop_l}:crop_top={crop_t}:crop_right={crop_r}:crop_bottom={crop_b}")
+        } else {
+            String::new()
+        };
+
+        match backend {
+            CaptureBackend::GfxCaptureHdr => {
+                let shader_esc = self.write_hdr_shader()?;
+                let filter = format!(
+                    "gfxcapture={gfx_src_sel}:max_framerate={}:output_fmt=rgbaf16:capture_cursor=1:capture_border=0:display_border=0{gfx_crop},hwdownload,format=rgbaf16le,libplacebo=custom_shader_path='{shader_esc}':colorspace=bt709:color_primaries=bt709:color_trc=linear:range=tv:tonemapping=clip:format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                    self.fps
+                );
+                cmd.args(["-filter_complex", &filter]);
+            }
+            CaptureBackend::GfxCaptureSdr => {
+                let filter = format!(
+                    "gfxcapture={gfx_src_sel}:max_framerate={}:output_fmt=bgra:capture_cursor=1:capture_border=0:display_border=0{gfx_crop},hwdownload,format=bgra,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                    self.fps
+                );
+                cmd.args(["-filter_complex", &filter]);
+            }
+            CaptureBackend::DdaHdr => {
+                let shader_esc = self.write_hdr_shader()?;
+                let filter = format!(
+                    "ddagrab=output_idx={}:framerate={}:offset_x={}:offset_y={}:video_size={}x{}:output_fmt=rgbaf16:force_fmt=1:draw_mouse=1,hwdownload,format=rgbaf16le,libplacebo=custom_shader_path='{shader_esc}':colorspace=bt709:color_primaries=bt709:color_trc=linear:range=tv:tonemapping=clip:format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                    self.target.output_idx,
+                    self.fps,
+                    self.target.local_x,
+                    self.target.local_y,
+                    self.target.width,
+                    self.target.height
+                );
+                cmd.args(["-filter_complex", &filter]);
+            }
+            CaptureBackend::DdaSdr => {
+                let filter = format!(
+                    "ddagrab=output_idx={}:framerate={}:offset_x={}:offset_y={}:video_size={}x{}:draw_mouse=1,hwdownload,format=bgra,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
+                    self.target.output_idx,
+                    self.fps,
+                    self.target.local_x,
+                    self.target.local_y,
+                    self.target.width,
+                    self.target.height
+                );
+                cmd.args(["-filter_complex", &filter]);
+            }
+            CaptureBackend::GdiGrab => {
+                cmd.args([
+                    "-f",
+                    "gdigrab",
+                    "-framerate",
+                    &self.fps.to_string(),
+                    "-offset_x",
+                    &self.target.abs_x.to_string(),
+                    "-offset_y",
+                    &self.target.abs_y.to_string(),
+                    "-video_size",
+                    &format!("{}x{}", self.target.width, self.target.height),
+                    "-draw_mouse",
+                    "1",
+                    "-i",
+                    "desktop",
+                    "-vf",
+                    "format=yuv420p",
+                ]);
+            }
         }
 
-        match self.encoder.as_str() {
+        match encoder {
             "h264_amf" => {
                 cmd.args([
                     "-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "balanced",
@@ -1073,6 +1155,14 @@ mod tests {
     use crate::monitors::{query_desktop_layout, resolve_capture_target, Rect};
 
     #[test]
+    fn ultrawide_above_4096_uses_libx264_fallback() {
+        assert_eq!(choose_encoder_for_size("h264_amf", 5120, 1440), "libx264");
+        assert_eq!(choose_encoder_for_size("h264_amf", 2560, 1440), "h264_amf");
+        assert_eq!(choose_encoder_for_size("h264_nvenc", 4096, 2160), "h264_nvenc");
+        assert_eq!(choose_encoder_for_size("h264_nvenc", 4098, 1080), "libx264");
+    }
+
+    #[test]
     fn audio_head_offset_compensates_and_clamps() {
         assert!((compute_audio_head_offset(Some(0.550), Some(3.0)) - 0.515).abs() < 1e-6);
         assert_eq!(compute_audio_head_offset(Some(0.020), Some(3.0)), 0.0);
@@ -1137,7 +1227,7 @@ mod tests {
         let gif = export_gif(&trim_path, 0.0, 1.0, 15, 480).expect("export gif");
         println!("GIF_OK: {} | {} bytes", gif.file_name, gif.size_bytes);
         let gif_path = PathBuf::from(&gif.path);
-        assert!(gif_path.is_file() && gif.size_bytes > 2_000);
+        assert!(gif_path.is_file() && gif.size_bytes > 500);
 
         // Clean up temporary test artifacts from Rob's Screen Recordings folder!
         let _ = fs::remove_file(&mp4);

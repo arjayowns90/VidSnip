@@ -149,6 +149,25 @@
     selBadge.style.top = (y0 > 40 ? y0 - 34 : y1 + 8) + "px";
   }
 
+  function monitorAt(px, py) {
+    return (
+      (layout.monitors || []).find(
+        (m) => px >= m.x && px < m.x + m.width && py >= m.y && py < m.y + m.height
+      ) ||
+      (layout.monitors || []).find((m) => m.primary) ||
+      (layout.monitors || [])[0] ||
+      null
+    );
+  }
+
+  function windowAt(px, py) {
+    return (
+      (layout.windows || []).find(
+        (w) => px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height
+      ) || null
+    );
+  }
+
   function setMode(next) {
     mode = next;
     dragging = false;
@@ -159,8 +178,17 @@
     document.body.style.cursor = next === "region" ? "crosshair" : "pointer";
     modeHint.textContent =
       next === "region" ? "Drag to select recording area" :
-      next === "window" ? "Click any window to capture" :
+      next === "window" ? "Click any open window to capture" :
       "Click a display to record full screen";
+
+    // Immediately highlight the current monitor in Full Screen mode so clicking works right away!
+    if (next === "fullscreen") {
+      const hit = monitorAt(layout.cursorX ?? 0, layout.cursorY ?? 0);
+      if (hit) {
+        const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
+        drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`);
+      }
+    }
   }
 
   document.querySelectorAll(".mode-btn[data-mode]").forEach((btn) => {
@@ -180,17 +208,41 @@
   }
 
   window.addEventListener("mousedown", (e) => {
+    if (e.button === 2) {
+      e.preventDefault();
+      dragging = false;
+      clearBox();
+      invoke("cancel_selection");
+      return;
+    }
     if (e.button !== 0 || isInsideModeBar(e)) return;
     if (mode === "region") {
       dragging = true;
       startX = e.clientX;
       startY = e.clientY;
       drawCutout({ x: startX, y: startY, w: 2, h: 2 });
-    } else if (curRect) {
-      const phys = cssToPhys(curRect);
-      invoke("confirm_selection", { rect: phys });
+    } else if (mode === "fullscreen") {
+      const s = dpr();
+      const hit = monitorAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
+      if (hit) {
+        invoke("confirm_selection", {
+          rect: { x: hit.x, y: hit.y, width: hit.width, height: hit.height },
+        });
+      }
+    } else if (mode === "window") {
+      const s = dpr();
+      const hit = windowAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
+      if (hit) {
+        invoke("confirm_selection", {
+          rect: { x: hit.x, y: hit.y, width: hit.width, height: hit.height },
+        });
+      } else {
+        modeHint.textContent = "Click an open window (or pick Region / Full Screen)";
+      }
     }
   });
+
+  window.addEventListener("contextmenu", (e) => e.preventDefault());
 
   window.addEventListener("mousemove", (e) => {
     if (isInsideModeBar(e) && !dragging) return;
@@ -203,9 +255,7 @@
       drawCutout({ x, y, w, h });
     } else if (mode === "window") {
       const s = dpr();
-      const px = e.clientX * s + layout.virtualX;
-      const py = e.clientY * s + layout.virtualY;
-      const hit = (layout.windows || []).find((w) => px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height);
+      const hit = windowAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
       if (hit) {
         const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
         drawCutout(cr, `${hit.title.slice(0, 34)} (${hit.width}×${hit.height})`);
@@ -214,9 +264,7 @@
       }
     } else if (mode === "fullscreen") {
       const s = dpr();
-      const px = e.clientX * s + layout.virtualX;
-      const py = e.clientY * s + layout.virtualY;
-      const hit = (layout.monitors || []).find((m) => px >= m.x && px <= m.x + m.width && py >= m.y && py <= m.y + m.height) || layout.monitors[0];
+      const hit = monitorAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
       if (hit) {
         const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
         drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`);
@@ -250,10 +298,10 @@
   listen("overlay-open", (ev) => {
     layout = ev.payload || layout;
     setMode("region");
-    // Center mode bar on the primary monitor so it never splits across multi-monitor seams!
-    const prim = (layout.monitors || []).find((m) => m.primary) || layout.monitors?.[0];
-    if (prim) {
-      const cr = physToCss(prim.x, prim.y, prim.width, prim.height);
+    // Center mode bar on the monitor currently under the cursor (fallback: primary).
+    const activeMon = monitorAt(layout.cursorX ?? 0, layout.cursorY ?? 0);
+    if (activeMon) {
+      const cr = physToCss(activeMon.x, activeMon.y, activeMon.width, activeMon.height);
       modeBar.style.left = Math.round(cr.x + cr.w / 2) + "px";
       modeBar.style.top = Math.round(cr.y + 18) + "px";
     }
