@@ -11,15 +11,36 @@
     font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     display: flex; flex-direction: column;
   }
+  body {
+    border: 1px solid rgba(255,255,255,0.12);
+  }
+  /* Sleek thin dark scrollbars */
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: rgba(148,163,184,0.24); border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: rgba(148,163,184,0.44); }
+
   header {
     display: flex; align-items: center; justify-content: space-between;
-    padding: 12px 16px; background: #121722;
+    height: 48px; padding: 0 6px 0 16px; background: #111622;
     border-bottom: 1px solid rgba(255,255,255,0.08);
     flex-shrink: 0;
   }
-  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand { display: flex; align-items: center; gap: 9px; height: 100%; padding-right: 12px; }
   .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,0.65); }
-  .brand h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.2px; }
+  .brand h1 { font-size: 13.5px; font-weight: 700; letter-spacing: 0.25px; color: #f8fafc; }
+  .drag-spacer { flex: 1; height: 100%; min-width: 12px; }
+  .win-sep { width: 1px; height: 20px; background: rgba(255,255,255,0.1); margin: 0 4px; }
+  .win-controls { display: inline-flex; align-items: center; gap: 2px; }
+  .win-btn {
+    border: none; background: transparent; color: #94a3b8;
+    width: 34px; height: 30px; border-radius: 7px;
+    display: inline-flex; align-items: center; justify-content: center;
+    cursor: pointer; transition: background 0.12s, color 0.12s;
+  }
+  .win-btn:hover { background: rgba(255,255,255,0.1); color: #f8fafc; }
+  .win-btn.close:hover { background: #ef4444; color: #fff; }
+  .win-btn svg { width: 11px; height: 11px; stroke: currentColor; stroke-width: 1.6; fill: none; }
   .tabs {
     display: inline-flex; gap: 4px; padding: 3px;
     background: rgba(255,255,255,0.05); border-radius: 9px;
@@ -130,17 +151,31 @@
 </style>
 </head>
 <body>
-  <header>
-    <div class="brand">
-      <span class="brand-dot"></span>
-      <h1>VidSnip</h1>
+  <header id="titlebar" data-tauri-drag-region>
+    <div class="brand" data-tauri-drag-region>
+      <span class="brand-dot" data-tauri-drag-region></span>
+      <h1 data-tauri-drag-region>VidSnip</h1>
     </div>
+    <div class="drag-spacer" data-tauri-drag-region></div>
     <div class="tabs">
       <button class="tab active" data-tab="history">Clip History</button>
       <button class="tab" data-tab="settings">Settings</button>
     </div>
+    <div class="drag-spacer" data-tauri-drag-region></div>
     <div class="hdr-actions">
       <button class="btn" id="btn-open-folder" title="Open clips folder in File Explorer">📂 Open Folder</button>
+      <div class="win-sep"></div>
+      <div class="win-controls">
+        <button class="win-btn" id="win-min" title="Minimize">
+          <svg viewBox="0 0 12 12"><line x1="2" y1="6" x2="10" y2="6"/></svg>
+        </button>
+        <button class="win-btn" id="win-max" title="Maximize / Restore">
+          <svg viewBox="0 0 12 12"><rect x="2.2" y="2.2" width="7.6" height="7.6" rx="1.2"/></svg>
+        </button>
+        <button class="win-btn close" id="win-close" title="Close">
+          <svg viewBox="0 0 12 12"><line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/></svg>
+        </button>
+      </div>
     </div>
   </header>
 
@@ -399,6 +434,19 @@
 
   document.getElementById("btn-open-folder").addEventListener("click", () => invoke("open_clips_folder"));
   document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+  // Frameless custom window controls
+  const appWin = getCurrentWindow();
+  document.getElementById("win-min").addEventListener("click", () => appWin.minimize());
+  document.getElementById("win-max").addEventListener("click", () => appWin.toggleMaximize());
+  document.getElementById("win-close").addEventListener("click", () => {
+    stopMedia();
+    appWin.hide();
+  });
+  document.getElementById("titlebar").addEventListener("dblclick", (e) => {
+    if (e.target.closest("button")) return;
+    appWin.toggleMaximize();
+  });
 
   btnCopy.addEventListener("click", async () => {
     if (!selectedPath) return;
