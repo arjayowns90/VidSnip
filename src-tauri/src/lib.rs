@@ -4,17 +4,24 @@ pub mod dxgi_cap;
 pub mod hotkey;
 pub mod monitors;
 pub mod recorder;
+pub mod settings;
 
 use monitors::{query_desktop_layout, resolve_capture_target, DesktopLayout, MonitorInfo, Rect};
 use recorder::{detect_best_encoder, export_gif, find_ffmpeg, ActiveRecording};
 use serde::{Deserialize, Serialize};
+use settings::{
+    cleanup_old_clips, is_vidsnip_clip_name, list_clips_in_dir, load_settings, open_in_explorer,
+    pick_folder_dialog, resolve_save_dir, save_settings, AppSettings, CleanupReport, ClipEntry,
+};
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent,
+};
 
 fn log_line(msg: &str) {
     let p = std::env::temp_dir().join("vidsnip.log");
@@ -105,14 +112,48 @@ fn place_toolbar_outside(
     (ideal_x, my + 18, true)
 }
 
-#[derive(Default)]
 pub struct AppState {
     pub active: Mutex<Option<ActiveRecording>>,
     pub selected_rect: Mutex<Option<Rect>>,
     pub last_layout: Mutex<Option<DesktopLayout>>,
     pub options: Mutex<ClipOptions>,
+    pub settings: Mutex<AppSettings>,
     pub finalizing: AtomicBool,
     pub toolbar_overlaps_capture: AtomicBool,
+    pub toast_path: Mutex<Option<String>>,
+    pub toast_hovered: AtomicBool,
+    pub toast_seq: AtomicU64,
+}
+
+impl AppState {
+    fn from_disk() -> Self {
+        let cfg = load_settings();
+        let opts = ClipOptions {
+            pc_audio: cfg.default_pc_audio,
+            mic_audio: cfg.default_mic_audio,
+            format: cfg.default_format.clone(),
+            max_sec: 0,
+        };
+        Self {
+            active: Mutex::new(None),
+            selected_rect: Mutex::new(None),
+            last_layout: Mutex::new(None),
+            options: Mutex::new(opts),
+            settings: Mutex::new(cfg),
+            finalizing: AtomicBool::new(false),
+            toolbar_overlaps_capture: AtomicBool::new(false),
+            toast_path: Mutex::new(None),
+            toast_hovered: AtomicBool::new(false),
+            toast_seq: AtomicU64::new(0),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsPayload {
+    pub settings: AppSettings,
+    pub effective_save_dir: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -249,7 +290,18 @@ fn hide_capture_chrome(app: &AppHandle) {
     }
 }
 
-fn show_toast(app: &AppHandle, title: &str, subtitle: &str, is_error: bool) {
+fn show_toast(
+    app: &AppHandle,
+    title: &str,
+    subtitle: &str,
+    is_error: bool,
+    click_path: Option<String>,
+) {
+    let state = app.state::<AppState>();
+    let seq = state.toast_seq.fetch_add(1, Ordering::SeqCst) + 1;
+    state.toast_hovered.store(false, Ordering::SeqCst);
+    *state.toast_path.lock().unwrap() = click_path.clone();
+
     let layout = query_desktop_layout();
     let prim = layout
         .monitors
@@ -259,8 +311,8 @@ fn show_toast(app: &AppHandle, title: &str, subtitle: &str, is_error: bool) {
 
     if let Some(tw) = app.get_webview_window("toast") {
         let sf = tw.scale_factor().unwrap_or(1.0);
-        let tw_w = (360.0 * sf).round() as i32;
-        let tw_h = (58.0 * sf).round() as i32;
+        let tw_w = (370.0 * sf).round() as i32;
+        let tw_h = (62.0 * sf).round() as i32;
         let (tx, ty) = prim
             .map(|m| {
                 (
@@ -269,15 +321,17 @@ fn show_toast(app: &AppHandle, title: &str, subtitle: &str, is_error: bool) {
                 )
             })
             .unwrap_or((1500, 940));
-        let _ = tw.set_ignore_cursor_events(true);
+        // Clickable when a clip path is attached; still WS_EX_NOACTIVATE so it never steals focus!
+        let _ = tw.set_ignore_cursor_events(click_path.is_none());
         let _ = tw.set_position(PhysicalPosition::new(tx.max(12), ty.max(12)));
-        let _ = tw.set_size(LogicalSize::new(360.0, 58.0));
+        let _ = tw.set_size(LogicalSize::new(370.0, 62.0));
         let _ = app.emit(
             "toast-show",
             serde_json::json!({
                 "title": title,
                 "subtitle": subtitle,
                 "isError": is_error,
+                "clickable": click_path.is_some(),
             }),
         );
         let _ = tw.show();
@@ -286,11 +340,44 @@ fn show_toast(app: &AppHandle, title: &str, subtitle: &str, is_error: bool) {
 
         let app_clone = app.clone();
         std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(2600));
-            if let Some(w) = app_clone.get_webview_window("toast") {
-                let _ = w.hide();
+            let mut remaining_ms: i32 = if click_path.is_some() { 4200 } else { 2600 };
+            while remaining_ms > 0 {
+                std::thread::sleep(Duration::from_millis(120));
+                let st = app_clone.state::<AppState>();
+                if st.toast_seq.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                if st.toast_hovered.load(Ordering::SeqCst) {
+                    // Hold open while mouse hovers, then give 1.2s grace once cursor leaves.
+                    remaining_ms = remaining_ms.max(1200);
+                } else {
+                    remaining_ms -= 120;
+                }
+            }
+            let st = app_clone.state::<AppState>();
+            if st.toast_seq.load(Ordering::SeqCst) == seq {
+                if let Some(w) = app_clone.get_webview_window("toast") {
+                    let _ = w.hide();
+                }
             }
         });
+    }
+}
+
+#[tauri::command]
+fn toast_set_hover(state: State<AppState>, hovered: bool) {
+    state.toast_hovered.store(hovered, Ordering::SeqCst);
+}
+
+#[tauri::command]
+fn toast_clicked(app: AppHandle, state: State<AppState>) {
+    let target = state.toast_path.lock().unwrap().clone();
+    state.toast_seq.fetch_add(1, Ordering::SeqCst);
+    if let Some(w) = app.get_webview_window("toast") {
+        let _ = w.hide();
+    }
+    if let Some(p) = target {
+        let _ = open_in_explorer(&PathBuf::from(p));
     }
 }
 
@@ -314,14 +401,32 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
         return Err("No active recording.".to_string());
     };
 
+    let cfg = state.settings.lock().unwrap().clone();
+    let out_dir = resolve_save_dir(&cfg);
+
     log_line("finish_and_copy: finalizing recording");
-    let finish_res = rec.finish();
+    let finish_res = match out_dir {
+        Ok(dir) => rec.finish_in_dir(&dir),
+        Err(e) => Err(e),
+    };
     let result = match finish_res {
         Ok(mp4) => {
             log_line(&format!(
                 "finish_and_copy: MP4 ok {} ({:.2}s, {} bytes)",
                 mp4.file_name, mp4.duration_sec, mp4.size_bytes
             ));
+            // Run quiet background auto-cleanup of old unpinned clips after saving!
+            let cfg_clean = cfg.clone();
+            std::thread::spawn(move || {
+                let rep = cleanup_old_clips(&cfg_clean);
+                if rep.deleted_count > 0 {
+                    log_line(&format!(
+                        "auto-cleanup: removed {} old clip(s) ({} bytes)",
+                        rep.deleted_count, rep.freed_bytes
+                    ));
+                }
+            });
+
             if opts.format.eq_ignore_ascii_case("gif") {
                 let mp4_path = PathBuf::from(&mp4.path);
                 let end = mp4.duration_sec.max(0.2).min(30.0);
@@ -337,8 +442,9 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
                         show_toast(
                             &app,
                             "GIF copied — press Ctrl+V",
-                            &format!("{} ({})", gif.file_name, sz),
+                            &format!("{} · Click to open folder", sz),
                             false,
+                            Some(gif.path.clone()),
                         );
                         Ok(CopiedClipInfo {
                             path: gif.path,
@@ -351,7 +457,13 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
                     Err(e) => {
                         log_line(&format!("finish_and_copy: GIF error {e}"));
                         let _ = clipboard::copy_file_to_clipboard(&mp4_path);
-                        show_toast(&app, "MP4 copied (GIF failed)", &e, true);
+                        show_toast(
+                            &app,
+                            "MP4 copied (GIF failed)",
+                            &e,
+                            true,
+                            Some(mp4.path.clone()),
+                        );
                         Ok(CopiedClipInfo {
                             path: mp4.path,
                             file_name: mp4.file_name,
@@ -373,8 +485,9 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
                 show_toast(
                     &app,
                     "Video copied — press Ctrl+V",
-                    &format!("{:.1}s · {}", mp4.duration_sec, sz),
+                    &format!("{:.1}s · {} · Click to open folder", mp4.duration_sec, sz),
                     false,
+                    Some(mp4.path.clone()),
                 );
                 Ok(CopiedClipInfo {
                     path: mp4.path,
@@ -387,7 +500,7 @@ fn finish_and_copy_sync(app: AppHandle) -> Result<CopiedClipInfo, String> {
         }
         Err(e) => {
             log_line(&format!("finish_and_copy: FAIL {e}"));
-            show_toast(&app, "Recording failed", &e, true);
+            show_toast(&app, "Recording failed", &e, true, None);
             Err(e)
         }
     };
@@ -514,7 +627,7 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
     let opts = state.options.lock().unwrap().clone();
     if let Some(tb) = app.get_webview_window("toolbar") {
         let sf = tb.scale_factor().unwrap_or(1.0);
-        let tb_w = (620.0 * sf).round() as i32;
+        let tb_w = (658.0 * sf).round() as i32;
         let tb_h = (44.0 * sf).round() as i32;
 
         let (tb_x, tb_y, overlaps) =
@@ -524,7 +637,7 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
             .store(overlaps, Ordering::SeqCst);
 
         let _ = tb.set_position(PhysicalPosition::new(tb_x, tb_y));
-        let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
+        let _ = tb.set_size(LogicalSize::new(658.0, 44.0));
         let _ = app.emit(
             "toolbar-ready",
             serde_json::json!({
@@ -533,9 +646,9 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
             }),
         );
         let _ = tb.show();
-        let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
+        let _ = tb.set_size(LogicalSize::new(658.0, 44.0));
         apply_floating_tool_style(&tb, false);
-        apply_see_through_pill(&tb, 620.0, 44.0);
+        apply_see_through_pill(&tb, 658.0, 44.0);
         pin_topmost_no_activate(&tb);
         let _ = tb.set_focus();
     }
@@ -629,7 +742,7 @@ async fn start_recording(
                 let _ = tb.show();
                 pin_topmost_no_activate(&tb);
             }
-            show_toast(&app, "Could not start recording", &e, true);
+            show_toast(&app, "Could not start recording", &e, true, None);
             return Err(e);
         }
     };
@@ -672,6 +785,159 @@ async fn stop_recording(app: AppHandle) -> Result<CopiedClipInfo, String> {
     tauri::async_runtime::spawn_blocking(move || finish_and_copy_sync(app_clone))
         .await
         .map_err(|e| format!("Finalizer failed: {e}"))?
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle, state: State<AppState>) {
+    *state.selected_rect.lock().unwrap() = None;
+    hide_capture_chrome(&app);
+    if let Some(sw) = app.get_webview_window("settings") {
+        let _ = app.emit("settings-open", serde_json::json!({}));
+        let _ = sw.center();
+        let _ = sw.show();
+        let _ = sw.unminimize();
+        let _ = sw.set_focus();
+    }
+}
+
+#[tauri::command]
+fn get_settings(state: State<AppState>) -> Result<SettingsPayload, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let dir = resolve_save_dir(&cfg)?;
+    Ok(SettingsPayload {
+        settings: cfg,
+        effective_save_dir: dir.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+fn update_settings(
+    state: State<AppState>,
+    settings: AppSettings,
+) -> Result<SettingsPayload, String> {
+    let dir = resolve_save_dir(&settings)?;
+    save_settings(&settings)?;
+    {
+        let mut guard = state.settings.lock().unwrap();
+        *guard = settings.clone();
+    }
+    {
+        let mut opts = state.options.lock().unwrap();
+        opts.pc_audio = settings.default_pc_audio;
+        opts.mic_audio = settings.default_mic_audio;
+        opts.format = settings.default_format.clone();
+    }
+    Ok(SettingsPayload {
+        settings,
+        effective_save_dir: dir.to_string_lossy().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn pick_save_folder(state: State<'_, AppState>) -> Result<Option<SettingsPayload>, String> {
+    let cur_cfg = state.settings.lock().unwrap().clone();
+    let cur_dir = resolve_save_dir(&cur_cfg).ok();
+    let picked = tauri::async_runtime::spawn_blocking(move || {
+        pick_folder_dialog(cur_dir.as_deref())
+    })
+    .await
+    .map_err(|e| format!("Folder dialog failed: {e}"))??;
+
+    let Some(folder) = picked else {
+        return Ok(None);
+    };
+    let mut next = state.settings.lock().unwrap().clone();
+    next.save_dir = Some(folder);
+    let dir = resolve_save_dir(&next)?;
+    save_settings(&next)?;
+    *state.settings.lock().unwrap() = next.clone();
+    Ok(Some(SettingsPayload {
+        settings: next,
+        effective_save_dir: dir.to_string_lossy().to_string(),
+    }))
+}
+
+#[tauri::command]
+fn list_clips(state: State<AppState>) -> Result<Vec<ClipEntry>, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let dir = resolve_save_dir(&cfg)?;
+    Ok(list_clips_in_dir(&dir, &cfg.pinned_files))
+}
+
+#[tauri::command]
+fn copy_clip_path(app: AppHandle, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    if !p.is_file() {
+        return Err("Clip file no longer exists.".to_string());
+    }
+    clipboard::copy_file_to_clipboard(&p)?;
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "Clip".to_string());
+    show_toast(
+        &app,
+        "Clip copied — press Ctrl+V",
+        &format!("{name} · Click to open folder"),
+        false,
+        Some(path),
+    );
+    Ok(())
+}
+
+#[tauri::command]
+fn reveal_clip(path: String) -> Result<(), String> {
+    open_in_explorer(&PathBuf::from(path))
+}
+
+#[tauri::command]
+fn open_clips_folder(state: State<AppState>) -> Result<(), String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    let dir = resolve_save_dir(&cfg)?;
+    open_in_explorer(&dir)
+}
+
+#[tauri::command]
+fn toggle_pin_clip(state: State<AppState>, file_name: String) -> Result<bool, String> {
+    let mut cfg = state.settings.lock().unwrap();
+    let pinned_now = if let Some(pos) = cfg
+        .pinned_files
+        .iter()
+        .position(|p| p.eq_ignore_ascii_case(&file_name))
+    {
+        cfg.pinned_files.remove(pos);
+        false
+    } else {
+        cfg.pinned_files.push(file_name);
+        true
+    };
+    save_settings(&cfg)?;
+    Ok(pinned_now)
+}
+
+#[tauri::command]
+fn delete_clip(state: State<AppState>, path: String) -> Result<(), String> {
+    let p = PathBuf::from(&path);
+    let name = p
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .ok_or_else(|| "Invalid clip path.".to_string())?;
+    if !is_vidsnip_clip_name(&name) {
+        return Err("Refusing to delete non-VidSnip file.".to_string());
+    }
+    if p.is_file() {
+        std::fs::remove_file(&p).map_err(|e| format!("Failed deleting clip: {e}"))?;
+    }
+    let mut cfg = state.settings.lock().unwrap();
+    cfg.pinned_files.retain(|x| !x.eq_ignore_ascii_case(&name));
+    let _ = save_settings(&cfg);
+    Ok(())
+}
+
+#[tauri::command]
+fn run_cleanup_now(state: State<AppState>) -> Result<CleanupReport, String> {
+    let cfg = state.settings.lock().unwrap().clone();
+    Ok(cleanup_old_clips(&cfg))
 }
 
 #[tauri::command]
@@ -730,8 +996,31 @@ pub fn run() {
         }
     });
 
+    let app_state = AppState::from_disk();
+    let startup_cfg = app_state.settings.lock().unwrap().clone();
+
+    // Run quiet auto-cleanup of old unpinned VidSnip clips right on daemon startup!
+    std::thread::spawn(move || {
+        let rep = cleanup_old_clips(&startup_cfg);
+        if rep.deleted_count > 0 {
+            log_line(&format!(
+                "startup auto-cleanup: removed {} old clip(s) ({} bytes)",
+                rep.deleted_count, rep.freed_bytes
+            ));
+        }
+    });
+
     tauri::Builder::default()
-        .manage(AppState::default())
+        .manage(app_state)
+        .on_window_event(|win, ev| {
+            // Closing the History & Settings window must HIDE it, NEVER exit the background daemon!
+            if win.label() == "settings" {
+                if let WindowEvent::CloseRequested { api, .. } = ev {
+                    api.prevent_close();
+                    let _ = win.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             get_desktop_layout,
             cancel_selection,
@@ -743,6 +1032,19 @@ pub fn run() {
             toggle_pause,
             stop_recording,
             discard_recording,
+            toast_set_hover,
+            toast_clicked,
+            open_settings,
+            get_settings,
+            update_settings,
+            pick_save_folder,
+            list_clips,
+            copy_clip_path,
+            reveal_clip,
+            open_clips_folder,
+            toggle_pin_clip,
+            delete_clip,
+            run_cleanup_now,
         ])
         .setup(move |app| {
             if verify_seethrough {

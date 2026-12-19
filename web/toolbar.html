@@ -103,6 +103,7 @@
       <div class="sep"></div>
       <button class="btn btn-on" id="btn-pc" title="Toggle PC system audio in clip">🔊 PC Audio</button>
       <button class="btn btn-off" id="btn-mic" title="Toggle Microphone in clip">🎙 Mic</button>
+      <button class="btn btn-icon" id="btn-settings" title="Clip History & Settings">⚙</button>
       <button class="btn btn-icon btn-danger" id="btn-cancel" title="Cancel (Esc)">✕</button>
     </div>
 
@@ -159,7 +160,7 @@
   const errEl = document.getElementById("err");
 
   const VIEW_WIDTHS = {
-    ready: 620,
+    ready: 658,
     starting: 136,
     rec: 340,
     save: 146,
@@ -214,6 +215,7 @@
 
   btnPc.addEventListener("click", () => { opts.pcAudio = !opts.pcAudio; syncUI(); });
   btnMic.addEventListener("click", () => { opts.micAudio = !opts.micAudio; syncUI(); });
+  document.getElementById("btn-settings").addEventListener("click", () => invoke("open_settings"));
   document.getElementById("btn-cancel").addEventListener("click", () => invoke("cancel_selection"));
   document.getElementById("btn-err-close").addEventListener("click", () => setView("ready"));
 

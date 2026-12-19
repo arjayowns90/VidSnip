@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "VidSnip",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "identifier": "com.vidsnip.desktop",
   "build": {
     "frontendDist": "../web"
@@ -42,7 +42,7 @@
         "label": "toolbar",
         "title": "VidSnip Bar",
         "url": "toolbar.html",
-        "width": 620,
+        "width": 658,
         "height": 44,
         "visible": false,
         "decorations": false,
@@ -56,8 +56,8 @@
         "label": "toast",
         "title": "VidSnip Toast",
         "url": "toast.html",
-        "width": 340,
-        "height": 54,
+        "width": 370,
+        "height": 62,
         "visible": false,
         "decorations": false,
         "transparent": true,
@@ -66,10 +66,28 @@
         "resizable": false,
         "shadow": false,
         "focus": false
+      },
+      {
+        "label": "settings",
+        "title": "VidSnip — History & Settings",
+        "url": "settings.html",
+        "width": 820,
+        "height": 540,
+        "minWidth": 680,
+        "minHeight": 440,
+        "visible": false,
+        "decorations": true,
+        "transparent": false,
+        "center": true,
+        "resizable": true
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'"
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; media-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:; img-src 'self' asset: http://asset.localhost https://asset.localhost blob: data:",
+      "assetProtocol": {
+        "enable": true,
+        "scope": ["**"]
+      }
     }
   },
   "bundle": {

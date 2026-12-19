@@ -66,6 +66,7 @@
     <button class="mode-btn" data-mode="fullscreen" title="Click any display for full-screen capture">⛶ Full Screen</button>
     <div class="mode-sep"></div>
     <span class="hint" id="mode-hint">Drag to select recording area</span>
+    <button class="mode-btn" id="btn-settings" title="Clip History & Settings">⚙</button>
     <button class="mode-btn" id="btn-cancel" title="Cancel (Esc)">✕</button>
   </div>
 
@@ -196,6 +197,11 @@
       e.stopPropagation();
       setMode(btn.dataset.mode);
     });
+  });
+
+  document.getElementById("btn-settings").addEventListener("click", (e) => {
+    e.stopPropagation();
+    invoke("open_settings");
   });
 
   document.getElementById("btn-cancel").addEventListener("click", (e) => {

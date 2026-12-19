@@ -989,7 +989,12 @@ vec4 hook() {{\n\
         Ok((pc_ok.is_some(), mic_ok.is_some()))
     }
 
-    pub fn finish(mut self) -> Result<RecordingResult, String> {
+    pub fn finish(self) -> Result<RecordingResult, String> {
+        let out_dir = recordings_dir()?;
+        self.finish_in_dir(&out_dir)
+    }
+
+    pub fn finish_in_dir(mut self, out_dir: &Path) -> Result<RecordingResult, String> {
         self.stop_current_segment();
 
         let valid_segments: Vec<&RecordedSegment> = self
@@ -1003,7 +1008,7 @@ vec4 hook() {{\n\
             return Err("No video frames were captured.".to_string());
         }
 
-        let out_dir = recordings_dir()?;
+        fs::create_dir_all(out_dir).map_err(|e| format!("Failed creating output folder: {e}"))?;
         let file_name = format!("VidSnip_{}.mp4", timestamp_slug());
         let final_path = out_dir.join(&file_name);
 

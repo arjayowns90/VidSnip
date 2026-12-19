@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>VidSnip — History &amp; Settings</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; user-select: none; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: #0d1118; color: #f1f5f9;
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    display: flex; flex-direction: column;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 12px 16px; background: #121722;
+    border-bottom: 1px solid rgba(255,255,255,0.08);
+    flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: #ef4444; box-shadow: 0 0 8px rgba(239,68,68,0.65); }
+  .brand h1 { font-size: 14px; font-weight: 700; letter-spacing: 0.2px; }
+  .tabs {
+    display: inline-flex; gap: 4px; padding: 3px;
+    background: rgba(255,255,255,0.05); border-radius: 9px;
+  }
+  .tab {
+    border: none; background: transparent; color: #94a3b8;
+    padding: 6px 14px; border-radius: 7px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; transition: background 0.12s, color 0.12s;
+  }
+  .tab:hover { color: #f8fafc; }
+  .tab.active { background: #ef4444; color: #fff; }
+  .hdr-actions { display: flex; align-items: center; gap: 8px; }
+  .btn {
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+    background: rgba(255,255,255,0.06); color: #e2e8f0;
+    padding: 6px 11px; font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 5px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { background: rgba(255,255,255,0.13); color: #fff; }
+  .btn-primary { background: #ef4444; border-color: #ef4444; color: #fff; }
+  .btn-primary:hover { background: #dc2626; border-color: #dc2626; }
+  .btn-on { background: rgba(34,197,94,0.2); border-color: rgba(34,197,94,0.45); color: #86efac; }
+  .btn-pin { background: rgba(245,158,11,0.2); border-color: rgba(245,158,11,0.45); color: #fcd34d; }
+  .btn-danger { color: #fca5a5; }
+  .btn-danger:hover { background: rgba(239,68,68,0.24); border-color: rgba(239,68,68,0.5); color: #fff; }
+
+  main { flex: 1; min-height: 0; display: flex; }
+  .panel { display: none; width: 100%; height: 100%; }
+  .panel.active { display: flex; }
+
+  /* History layout */
+  .list-col {
+    width: 300px; flex-shrink: 0; border-right: 1px solid rgba(255,255,255,0.08);
+    display: flex; flex-direction: column; min-height: 0; background: #0f141d;
+  }
+  .list-bar {
+    padding: 10px 12px; font-size: 11.5px; color: #94a3b8;
+    border-bottom: 1px solid rgba(255,255,255,0.06);
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .clip-list { flex: 1; overflow-y: auto; padding: 6px; display: flex; flex-direction: column; gap: 4px; }
+  .clip-item {
+    padding: 9px 10px; border-radius: 9px; cursor: pointer;
+    border: 1px solid transparent; background: transparent;
+    transition: background 0.1s, border-color 0.1s;
+  }
+  .clip-item:hover { background: rgba(255,255,255,0.05); }
+  .clip-item.selected { background: rgba(239,68,68,0.14); border-color: rgba(239,68,68,0.42); }
+  .clip-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .clip-name { font-size: 12.5px; font-weight: 600; color: #f8fafc; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    font-size: 10px; font-weight: 700; padding: 2px 6px; border-radius: 5px;
+    background: rgba(255,255,255,0.09); color: #cbd5e1; text-transform: uppercase; flex-shrink: 0;
+  }
+  .badge.gif { background: rgba(168,85,247,0.22); color: #d8b4fe; }
+  .clip-meta { font-size: 11px; color: #94a3b8; margin-top: 3px; display: flex; gap: 8px; align-items: center; }
+
+  .preview-col {
+    flex: 1; min-width: 0; display: flex; flex-direction: column; padding: 14px 16px; gap: 12px;
+  }
+  .stage {
+    flex: 1; min-height: 0; background: #07090e;
+    border: 1px solid rgba(255,255,255,0.08); border-radius: 12px;
+    display: flex; align-items: center; justify-content: center; overflow: hidden;
+    position: relative;
+  }
+  .stage video, .stage img {
+    max-width: 100%; max-height: 100%; object-fit: contain; outline: none;
+  }
+  .empty { color: #64748b; font-size: 13px; text-align: center; padding: 24px; line-height: 1.5; }
+  .preview-actions {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+  }
+  .preview-info { font-size: 12px; color: #94a3b8; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .act-group { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+
+  /* Settings layout */
+  .settings-wrap {
+    width: 100%; overflow-y: auto; padding: 18px 22px; display: flex; flex-direction: column; gap: 16px;
+  }
+  .card {
+    background: #121722; border: 1px solid rgba(255,255,255,0.08);
+    border-radius: 12px; padding: 15px 16px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .card-title { font-size: 13.5px; font-weight: 700; color: #f8fafc; }
+  .card-desc { font-size: 12px; color: #94a3b8; line-height: 1.45; }
+  .row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .seg {
+    display: inline-flex; gap: 3px; padding: 3px;
+    background: rgba(255,255,255,0.05); border-radius: 9px;
+  }
+  .seg button {
+    border: none; background: transparent; color: #cbd5e1;
+    padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .seg button:hover { background: rgba(255,255,255,0.08); color: #fff; }
+  .seg button.active { background: #ef4444; color: #fff; }
+  .path-box {
+    flex: 1; min-width: 220px; background: #0a0d14;
+    border: 1px solid rgba(255,255,255,0.1); border-radius: 8px;
+    padding: 7px 10px; font-size: 12px; color: #cbd5e1;
+    font-family: Consolas, monospace; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    user-select: text;
+  }
+  .status-msg { font-size: 12px; color: #86efac; min-height: 16px; }
+  .hidden { display: none !important; }
+</style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span class="brand-dot"></span>
+      <h1>VidSnip</h1>
+    </div>
+    <div class="tabs">
+      <button class="tab active" data-tab="history">Clip History</button>
+      <button class="tab" data-tab="settings">Settings</button>
+    </div>
+    <div class="hdr-actions">
+      <button class="btn" id="btn-open-folder" title="Open clips folder in File Explorer">📂 Open Folder</button>
+    </div>
+  </header>
+
+  <main>
+    <!-- HISTORY TAB -->
+    <section id="tab-history" class="panel active">
+      <div class="list-col">
+        <div class="list-bar">
+          <span id="clip-summary">0 clips</span>
+          <button class="btn" id="btn-refresh" style="padding:3px 8px;font-size:11px;">↻ Refresh</button>
+        </div>
+        <div class="clip-list" id="clip-list"></div>
+      </div>
+
+      <div class="preview-col">
+        <div class="stage" id="stage">
+          <div class="empty" id="empty-msg">No VidSnip clips yet.<br/>Press <b>Win + Shift + R</b> to record one.</div>
+          <video id="vid-player" class="hidden" controls playsinline></video>
+          <img id="gif-player" class="hidden" alt="GIF preview" />
+        </div>
+        <div class="preview-actions" id="preview-bar">
+          <div class="preview-info" id="preview-info">Select a clip to preview</div>
+          <div class="act-group">
+            <button class="btn btn-primary" id="btn-copy" disabled>📋 Copy (Ctrl+V)</button>
+            <button class="btn" id="btn-reveal" disabled>📂 Folder</button>
+            <button class="btn" id="btn-pin" disabled title="Pinned clips are skipped by auto-delete">📌 Keep</button>
+            <button class="btn btn-danger" id="btn-del" disabled>🗑 Delete</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- SETTINGS TAB -->
+    <section id="tab-settings" class="panel">
+      <div class="settings-wrap">
+        <div class="card">
+          <div class="card-title">Auto-Delete Old Clips</div>
+          <div class="card-desc">
+            Automatically removes unpinned <code>VidSnip_*</code> recordings older than the chosen age on startup and after each clip. Pinned clips (📌) and unrelated files are never deleted.
+          </div>
+          <div class="row">
+            <div class="seg" id="seg-days">
+              <button data-days="0">Off</button>
+              <button data-days="3">3 days</button>
+              <button data-days="7">7 days</button>
+              <button data-days="14">14 days</button>
+              <button data-days="30">30 days</button>
+            </div>
+            <button class="btn" id="btn-clean-now">🧹 Clean Up Now</button>
+          </div>
+          <div class="status-msg" id="clean-status"></div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Save Folder</div>
+          <div class="card-desc">Where new MP4 and GIF clips are stored and scanned for history.</div>
+          <div class="row">
+            <div class="path-box" id="save-dir-box"></div>
+            <button class="btn" id="btn-browse">Browse…</button>
+            <button class="btn" id="btn-reset-dir">Reset Default</button>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-title">Default Recording Options</div>
+          <div class="card-desc">Pre-selected toggles whenever you press <b>Win + Shift + R</b>.</div>
+          <div class="row">
+            <button class="btn" id="def-pc">🔊 PC Audio</button>
+            <button class="btn" id="def-mic">🎙 Mic</button>
+            <div class="seg" id="def-fmt">
+              <button data-fmt="mp4">MP4</button>
+              <button data-fmt="gif">GIF</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+  </main>
+
+<script>
+  const { invoke, convertFileSrc } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+  const { getCurrentWindow } = window.__TAURI__.window;
+
+  let cfg = {
+    autoDeleteDays: 7,
+    saveDir: null,
+    defaultPcAudio: true,
+    defaultMicAudio: false,
+    defaultFormat: "mp4",
+    pinnedFiles: [],
+  };
+  let effectiveSaveDir = "";
+  let clips = [];
+  let selectedPath = null;
+
+  const clipList = document.getElementById("clip-list");
+  const clipSummary = document.getElementById("clip-summary");
+  const emptyMsg = document.getElementById("empty-msg");
+  const vidPlayer = document.getElementById("vid-player");
+  const gifPlayer = document.getElementById("gif-player");
+  const previewInfo = document.getElementById("preview-info");
+  const btnCopy = document.getElementById("btn-copy");
+  const btnReveal = document.getElementById("btn-reveal");
+  const btnPin = document.getElementById("btn-pin");
+  const btnDel = document.getElementById("btn-del");
+  const saveDirBox = document.getElementById("save-dir-box");
+  const cleanStatus = document.getElementById("clean-status");
+  const defPc = document.getElementById("def-pc");
+  const defMic = document.getElementById("def-mic");
+
+  function fmtSize(b) {
+    if (b >= 1024 * 1024) return (b / (1024 * 1024)).toFixed(1) + " MB";
+    if (b >= 1024) return Math.round(b / 1024) + " KB";
+    return b + " B";
+  }
+
+  function fmtWhen(ms) {
+    if (!ms) return "";
+    const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+    if (diffSec < 60) return "just now";
+    if (diffSec < 3600) return Math.floor(diffSec / 60) + "m ago";
+    if (diffSec < 86400) return Math.floor(diffSec / 3600) + "h ago";
+    const days = Math.floor(diffSec / 86400);
+    if (days < 14) return days + "d ago";
+    return new Date(ms).toLocaleDateString();
+  }
+
+  function stopMedia() {
+    vidPlayer.pause();
+    vidPlayer.removeAttribute("src");
+    vidPlayer.load();
+    gifPlayer.removeAttribute("src");
+  }
+
+  function renderPreview() {
+    const c = clips.find((x) => x.path === selectedPath) || null;
+    btnCopy.disabled = !c;
+    btnReveal.disabled = !c;
+    btnPin.disabled = !c;
+    btnDel.disabled = !c;
+
+    if (!c) {
+      stopMedia();
+      vidPlayer.classList.add("hidden");
+      gifPlayer.classList.add("hidden");
+      emptyMsg.classList.remove("hidden");
+      emptyMsg.innerHTML = clips.length
+        ? "Select a clip from the left to preview."
+        : "No VidSnip clips yet.<br/>Press <b>Win + Shift + R</b> to record one.";
+      previewInfo.textContent = "No clip selected";
+      btnPin.className = "btn";
+      btnPin.textContent = "📌 Keep";
+      return;
+    }
+
+    emptyMsg.classList.add("hidden");
+    const url = convertFileSrc(c.path);
+    if (c.format === "gif") {
+      vidPlayer.pause();
+      vidPlayer.classList.add("hidden");
+      gifPlayer.src = url;
+      gifPlayer.classList.remove("hidden");
+    } else {
+      gifPlayer.classList.add("hidden");
+      if (vidPlayer.dataset.cur !== c.path) {
+        vidPlayer.dataset.cur = c.path;
+        vidPlayer.src = url;
+      }
+      vidPlayer.classList.remove("hidden");
+    }
+
+    const dt = c.modifiedMs ? new Date(c.modifiedMs).toLocaleString() : "";
+    previewInfo.textContent = `${c.fileName} · ${fmtSize(c.sizeBytes)} · ${dt}`;
+    btnPin.className = "btn " + (c.pinned ? "btn-pin" : "");
+    btnPin.textContent = c.pinned ? "📌 Pinned" : "📌 Keep";
+  }
+
+  function renderList() {
+    const totalBytes = clips.reduce((s, c) => s + (c.sizeBytes || 0), 0);
+    clipSummary.textContent = `${clips.length} clip${clips.length === 1 ? "" : "s"} · ${fmtSize(totalBytes)}`;
+    clipList.innerHTML = "";
+    for (const c of clips) {
+      const el = document.createElement("div");
+      el.className = "clip-item" + (c.path === selectedPath ? " selected" : "");
+      el.innerHTML = `
+        <div class="clip-top">
+          <div class="clip-name">${c.pinned ? "📌 " : ""}${c.fileName}</div>
+          <span class="badge ${c.format === "gif" ? "gif" : ""}">${c.format}</span>
+        </div>
+        <div class="clip-meta">
+          <span>${fmtWhen(c.modifiedMs)}</span>
+          <span>·</span>
+          <span>${fmtSize(c.sizeBytes)}</span>
+        </div>
+      `;
+      el.addEventListener("click", () => {
+        selectedPath = c.path;
+        renderList();
+        renderPreview();
+      });
+      clipList.appendChild(el);
+    }
+  }
+
+  function renderSettings() {
+    document.querySelectorAll("#seg-days button").forEach((b) => {
+      b.classList.toggle("active", Number(b.dataset.days) === Number(cfg.autoDeleteDays));
+    });
+    saveDirBox.textContent = effectiveSaveDir || "";
+    defPc.className = "btn " + (cfg.defaultPcAudio ? "btn-on" : "");
+    defPc.textContent = cfg.defaultPcAudio ? "🔊 PC Audio: On" : "🔇 PC Audio: Off";
+    defMic.className = "btn " + (cfg.defaultMicAudio ? "btn-on" : "");
+    defMic.textContent = cfg.defaultMicAudio ? "🎙 Mic: On" : "🎙 Mic: Off";
+    document.querySelectorAll("#def-fmt button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.fmt === cfg.defaultFormat);
+    });
+  }
+
+  async function refreshAll() {
+    try {
+      const sp = await invoke("get_settings");
+      cfg = sp.settings;
+      effectiveSaveDir = sp.effectiveSaveDir;
+      renderSettings();
+    } catch {}
+    try {
+      clips = await invoke("list_clips");
+      if (!selectedPath || !clips.some((c) => c.path === selectedPath)) {
+        selectedPath = clips.length ? clips[0].path : null;
+      }
+      renderList();
+      renderPreview();
+    } catch {}
+  }
+
+  async function saveCfg() {
+    try {
+      const sp = await invoke("update_settings", { settings: cfg });
+      cfg = sp.settings;
+      effectiveSaveDir = sp.effectiveSaveDir;
+      renderSettings();
+    } catch {}
+  }
+
+  // Tabs
+  document.querySelectorAll(".tab").forEach((t) => {
+    t.addEventListener("click", () => {
+      const name = t.dataset.tab;
+      document.querySelectorAll(".tab").forEach((b) => b.classList.toggle("active", b === t));
+      document.getElementById("tab-history").classList.toggle("active", name === "history");
+      document.getElementById("tab-settings").classList.toggle("active", name === "settings");
+      if (name !== "history") vidPlayer.pause();
+    });
+  });
+
+  document.getElementById("btn-open-folder").addEventListener("click", () => invoke("open_clips_folder"));
+  document.getElementById("btn-refresh").addEventListener("click", refreshAll);
+
+  btnCopy.addEventListener("click", async () => {
+    if (!selectedPath) return;
+    await invoke("copy_clip_path", { path: selectedPath });
+  });
+  btnReveal.addEventListener("click", async () => {
+    if (!selectedPath) return;
+    await invoke("reveal_clip", { path: selectedPath });
+  });
+  btnPin.addEventListener("click", async () => {
+    const c = clips.find((x) => x.path === selectedPath);
+    if (!c) return;
+    const pinned = await invoke("toggle_pin_clip", { fileName: c.fileName });
+    c.pinned = pinned;
+    renderList();
+    renderPreview();
+  });
+  btnDel.addEventListener("click", async () => {
+    const c = clips.find((x) => x.path === selectedPath);
+    if (!c) return;
+    stopMedia();
+    vidPlayer.dataset.cur = "";
+    await invoke("delete_clip", { path: c.path });
+    await refreshAll();
+  });
+
+  // Settings controls
+  document.querySelectorAll("#seg-days button").forEach((b) => {
+    b.addEventListener("click", () => {
+      cfg.autoDeleteDays = Number(b.dataset.days);
+      cleanStatus.textContent = cfg.autoDeleteDays === 0
+        ? "Auto-delete turned off."
+        : `Clips older than ${cfg.autoDeleteDays} days will be cleaned up automatically.`;
+      saveCfg();
+    });
+  });
+
+  document.getElementById("btn-clean-now").addEventListener("click", async () => {
+    const rep = await invoke("run_cleanup_now");
+    cleanStatus.textContent = rep.deletedCount > 0
+      ? `Deleted ${rep.deletedCount} old clip${rep.deletedCount === 1 ? "" : "s"} (${fmtSize(rep.freedBytes)} freed).`
+      : "No unpinned clips older than your cutoff.";
+    await refreshAll();
+  });
+
+  document.getElementById("btn-browse").addEventListener("click", async () => {
+    const res = await invoke("pick_save_folder");
+    if (res) {
+      cfg = res.settings;
+      effectiveSaveDir = res.effectiveSaveDir;
+      await refreshAll();
+    }
+  });
+
+  document.getElementById("btn-reset-dir").addEventListener("click", async () => {
+    cfg.saveDir = null;
+    await saveCfg();
+    await refreshAll();
+  });
+
+  defPc.addEventListener("click", () => { cfg.defaultPcAudio = !cfg.defaultPcAudio; saveCfg(); });
+  defMic.addEventListener("click", () => { cfg.defaultMicAudio = !cfg.defaultMicAudio; saveCfg(); });
+  document.querySelectorAll("#def-fmt button").forEach((b) => {
+    b.addEventListener("click", () => { cfg.defaultFormat = b.dataset.fmt; saveCfg(); });
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      stopMedia();
+      getCurrentWindow().hide();
+    }
+  });
+
+  listen("settings-open", () => {
+    cleanStatus.textContent = "";
+    refreshAll();
+  });
+
+  refreshAll();
+</script>
+</body>
+</html>
