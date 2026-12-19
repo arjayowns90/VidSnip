@@ -1,6 +1,6 @@
 [package]
 name = "vidsnip"
-version = "1.2.2"
+version = "1.2.3"
 description = "VidSnip - Windows 10 Video Snipping Tool"
 edition = "2021"
 publish = false

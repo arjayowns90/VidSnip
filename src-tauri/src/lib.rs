@@ -3,6 +3,7 @@ pub mod clipboard;
 pub mod dxgi_cap;
 pub mod hotkey;
 pub mod monitors;
+pub mod native_bar;
 pub mod recorder;
 pub mod settings;
 
@@ -283,7 +284,8 @@ fn pin_topmost_no_activate(win: &tauri::WebviewWindow) {
 fn pin_topmost_no_activate(_win: &tauri::WebviewWindow) {}
 
 fn hide_capture_chrome(app: &AppHandle) {
-    for label in ["overlay", "border", "toolbar"] {
+    native_bar::hide();
+    for label in ["overlay", "border"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -621,37 +623,18 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
         pin_topmost_no_activate(&bw);
     }
 
-    // Place compact play bar cleanly near the selection (or top-center on full-screen).
-    // Because toolbar is a non-transparent rounded-region window with WDA_EXCLUDEFROMCAPTURE,
-    // DXGI DuplicateOutput1 sees straight through it — ZERO play bar, ZERO black box, ZERO yellow border!
+    // Show pure Win32 GDI play bar (ZERO WebView2!) right at the selection / top-center on full-screen.
+    // Because it is pure GDI + SetWindowRgn + WDA_EXCLUDEFROMCAPTURE, DXGI DuplicateOutput1 sees
+    // 100% straight through it — ZERO play bar, ZERO black box, ZERO yellow border!
     let opts = state.options.lock().unwrap().clone();
-    if let Some(tb) = app.get_webview_window("toolbar") {
-        let sf = tb.scale_factor().unwrap_or(1.0);
-        let tb_w = (658.0 * sf).round() as i32;
-        let tb_h = (44.0 * sf).round() as i32;
-
-        let (tb_x, tb_y, overlaps) =
-            place_toolbar_outside(&norm, tb_w, tb_h, target.output_idx, &layout.monitors);
-        state
-            .toolbar_overlaps_capture
-            .store(overlaps, Ordering::SeqCst);
-
-        let _ = tb.set_position(PhysicalPosition::new(tb_x, tb_y));
-        let _ = tb.set_size(LogicalSize::new(658.0, 44.0));
-        let _ = app.emit(
-            "toolbar-ready",
-            serde_json::json!({
-                "rect": norm,
-                "options": opts,
-            }),
-        );
-        let _ = tb.show();
-        let _ = tb.set_size(LogicalSize::new(658.0, 44.0));
-        apply_floating_tool_style(&tb, false);
-        apply_see_through_pill(&tb, 658.0, 44.0);
-        pin_topmost_no_activate(&tb);
-        let _ = tb.set_focus();
-    }
+    let tb_w = 654i32;
+    let tb_h = 44i32;
+    let (tb_x, tb_y, overlaps) =
+        place_toolbar_outside(&norm, tb_w, tb_h, target.output_idx, &layout.monitors);
+    state
+        .toolbar_overlaps_capture
+        .store(overlaps, Ordering::SeqCst);
+    native_bar::show_ready(tb_x, tb_y, opts);
 
     Ok(())
 }
@@ -661,19 +644,124 @@ fn start_new_snip(app: AppHandle) {
     handle_hotkey(&app);
 }
 
-#[tauri::command]
-fn resize_toolbar(app: AppHandle, width: f64, height: f64) {
-    if let Some(tb) = app.get_webview_window("toolbar") {
-        let sf = tb.scale_factor().unwrap_or(1.0);
-        let new_pw = (width * sf).round() as i32;
-        if let (Ok(pos), Ok(size)) = (tb.outer_position(), tb.outer_size()) {
-            let center_x = pos.x + (size.width as i32) / 2;
-            let new_x = center_x - new_pw / 2;
-            let _ = tb.set_position(PhysicalPosition::new(new_x, pos.y));
+fn start_recording_from_native(app: AppHandle, options: ClipOptions) {
+    let state = app.state::<AppState>();
+    log_line(&format!(
+        "start_recording: fmt={} maxSec={} pc={} mic={}",
+        options.format, options.max_sec, options.pc_audio, options.mic_audio
+    ));
+    *state.options.lock().unwrap() = options.clone();
+
+    let Some(rect) = state.selected_rect.lock().unwrap().clone() else {
+        native_bar::set_error("No capture region selected.".into());
+        return;
+    };
+    let layout = state
+        .last_layout
+        .lock()
+        .unwrap()
+        .clone()
+        .unwrap_or_else(query_desktop_layout);
+
+    let target = match resolve_capture_target(&rect, &layout.monitors) {
+        Ok(t) => t,
+        Err(e) => {
+            native_bar::set_error(e);
+            return;
         }
-        let _ = tb.set_size(LogicalSize::new(width, height));
-        apply_see_through_pill(&tb, width, height);
-        pin_topmost_no_activate(&tb);
+    };
+    let fps = if options.format.eq_ignore_ascii_case("gif") {
+        30
+    } else {
+        60
+    };
+    let pc = options.pc_audio;
+    let mic = options.mic_audio;
+    let max_sec = options.max_sec;
+
+    if state.toolbar_overlaps_capture.load(Ordering::SeqCst) {
+        if let Some(bw) = app.get_webview_window("border") {
+            let _ = bw.hide();
+        }
+    }
+
+    std::thread::spawn(move || {
+        match ActiveRecording::start(target, fps, pc, mic) {
+            Ok(rec) => {
+                log_line(&format!(
+                    "start_recording: RUNNING encoder={} pc={} mic={}",
+                    rec.encoder, rec.pc_audio_enabled, rec.mic_audio_enabled
+                ));
+                let st = app.state::<AppState>();
+                *st.active.lock().unwrap() = Some(rec);
+                native_bar::set_recording(max_sec);
+                let _ = app.emit(
+                    "border-state",
+                    serde_json::json!({ "recording": true, "paused": false }),
+                );
+            }
+            Err(e) => {
+                log_line(&format!("start_recording: ERROR {e}"));
+                native_bar::set_error(e.clone());
+                show_toast(&app, "Could not start recording", &e, true, None);
+            }
+        }
+    });
+}
+
+fn handle_native_bar_action(app: &AppHandle, action: native_bar::BarAction) {
+    let state = app.state::<AppState>();
+    match action {
+        native_bar::BarAction::Start(opts) => {
+            start_recording_from_native(app.clone(), opts);
+        }
+        native_bar::BarAction::TogglePause => {
+            let mut guard = state.active.lock().unwrap();
+            if let Some(rec) = guard.as_mut() {
+                let res = if rec.paused { rec.resume() } else { rec.pause() };
+                if res.is_ok() {
+                    let paused = rec.paused;
+                    native_bar::set_paused(paused);
+                    let _ = app.emit(
+                        "border-state",
+                        serde_json::json!({ "recording": !paused, "paused": paused }),
+                    );
+                }
+            }
+        }
+        native_bar::BarAction::Stop => {
+            let app_clone = app.clone();
+            std::thread::spawn(move || {
+                let _ = finish_and_copy_sync(app_clone);
+            });
+        }
+        native_bar::BarAction::Discard => {
+            log_line("discard_recording");
+            if let Some(rec) = state.active.lock().unwrap().take() {
+                std::thread::spawn(move || rec.discard());
+            }
+            *state.selected_rect.lock().unwrap() = None;
+            hide_capture_chrome(app);
+        }
+        native_bar::BarAction::Cancel => {
+            log_line("cancel_selection");
+            *state.selected_rect.lock().unwrap() = None;
+            hide_capture_chrome(app);
+        }
+        native_bar::BarAction::OpenSettings => {
+            *state.selected_rect.lock().unwrap() = None;
+            hide_capture_chrome(app);
+            if let Some(sw) = app.get_webview_window("settings") {
+                let _ = app.emit("settings-open", serde_json::json!({}));
+                let _ = sw.center();
+                let _ = sw.show();
+                let _ = sw.unminimize();
+                let _ = sw.set_focus();
+            }
+        }
+        native_bar::BarAction::OptionsChanged(opts) => {
+            *state.options.lock().unwrap() = opts;
+        }
     }
 }
 
@@ -1026,7 +1114,6 @@ pub fn run() {
             cancel_selection,
             confirm_selection,
             start_new_snip,
-            resize_toolbar,
             set_clip_options,
             start_recording,
             toggle_pause,
@@ -1047,20 +1134,22 @@ pub fn run() {
             run_cleanup_now,
         ])
         .setup(move |app| {
+            let bar_app = app.handle().clone();
+            native_bar::init_native_bar(move |action| {
+                handle_native_bar_action(&bar_app, action);
+            });
+
             if verify_seethrough {
                 let handle = app.handle().clone();
-                if let Some(tb) = app.get_webview_window("toolbar") {
-                    let _ = tb.set_position(PhysicalPosition::new(1700, 420));
-                    let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
-                    let _ = tb.show();
-                    apply_floating_tool_style(&tb, false);
-                    apply_see_through_pill(&tb, 620.0, 44.0);
-                    pin_topmost_no_activate(&tb);
-                }
                 std::thread::spawn(move || {
-                    std::thread::sleep(Duration::from_millis(500));
+                    std::thread::sleep(Duration::from_millis(250));
+                    // Show REAL native Win32 GDI play bar in Recording state right over top-center sky!
+                    native_bar::show_ready(2233, 18, ClipOptions::default());
+                    std::thread::sleep(Duration::from_millis(100));
+                    native_bar::set_recording(0);
+                    std::thread::sleep(Duration::from_millis(250));
                     let layout = query_desktop_layout();
-                    let sel = Rect { x: 1620, y: 380, width: 780, height: 130 };
+                    let sel = Rect { x: 2100, y: 0, width: 920, height: 120 };
                     if let Ok(target) = resolve_capture_target(&sel, &layout.monitors) {
                         if let Ok(rec) = ActiveRecording::start(target, 30, false, false) {
                             std::thread::sleep(Duration::from_millis(450));
@@ -1069,11 +1158,12 @@ pub fn run() {
                             }
                         }
                     }
+                    native_bar::hide();
                     handle.exit(0);
                 });
                 return Ok(());
             }
-            // Lightweight topmost heartbeat: whenever border/toolbar are visible, keep them pinned
+            // Lightweight topmost heartbeat: whenever border/bar are visible, keep them pinned
             // above any clicked app or video player behind the snip without stealing focus!
             let pin_app = app.handle().clone();
             std::thread::spawn(move || loop {
@@ -1083,11 +1173,7 @@ pub fn run() {
                         pin_topmost_no_activate(&bw);
                     }
                 }
-                if let Some(tb) = pin_app.get_webview_window("toolbar") {
-                    if tb.is_visible().unwrap_or(false) {
-                        pin_topmost_no_activate(&tb);
-                    }
-                }
+                native_bar::pin_topmost();
             });
             let hk_handle = app.handle().clone();
             match hotkey::spawn_global_hotkey(move || {
