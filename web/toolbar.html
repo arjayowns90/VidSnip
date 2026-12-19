@@ -1,0 +1,302 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<title>VidSnip Bar</title>
+<style>
+  * { box-sizing: border-box; user-select: none; margin: 0; padding: 0; }
+  html, body {
+    width: 100%; height: 100%; overflow: hidden;
+    background: transparent;
+    font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
+    color: #f8fafc;
+    display: flex; align-items: center; justify-content: center;
+  }
+  #bar {
+    display: inline-flex; align-items: center; gap: 8px;
+    height: 44px; padding: 0 12px;
+    max-width: calc(100vw - 12px);
+    background: rgba(16, 19, 27, 0.96);
+    border: 1px solid rgba(255, 255, 255, 0.18);
+    border-radius: 12px;
+    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
+    white-space: nowrap;
+  }
+  .group {
+    display: inline-flex; align-items: center; gap: 7px;
+    flex-shrink: 0;
+  }
+  .grip { color: #64748b; font-size: 13px; cursor: grab; padding: 0 2px; flex-shrink: 0; }
+  .btn {
+    border: 1px solid transparent; border-radius: 8px;
+    height: 30px; padding: 0 11px;
+    font-size: 12px; font-weight: 600; line-height: 1;
+    cursor: pointer; flex-shrink: 0;
+    display: inline-flex; align-items: center; justify-content: center; gap: 5px;
+    background: rgba(255, 255, 255, 0.08); color: #e2e8f0;
+    transition: background 0.1s, border-color 0.1s;
+  }
+  .btn:hover { background: rgba(255, 255, 255, 0.16); color: #fff; }
+  .btn-rec { background: #ef4444; color: #fff; padding: 0 13px; }
+  .btn-rec:hover { background: #dc2626; }
+  .btn-stop { background: #ef4444; color: #fff; padding: 0 13px; }
+  .btn-stop:hover { background: #dc2626; }
+  .btn-icon { width: 30px; padding: 0; }
+  .btn-on {
+    background: rgba(34, 197, 94, 0.22); color: #86efac;
+    border-color: rgba(34, 197, 94, 0.42);
+  }
+  .btn-off {
+    background: rgba(255, 255, 255, 0.06); color: #94a3b8;
+    border-color: rgba(255, 255, 255, 0.08);
+  }
+  .btn-danger { color: #fca5a5; }
+  .btn-danger:hover { background: rgba(239, 68, 68, 0.22); color: #fff; }
+  .seg {
+    display: inline-flex; align-items: center;
+    background: rgba(255, 255, 255, 0.06);
+    border-radius: 8px; padding: 2px; gap: 2px;
+    flex-shrink: 0;
+  }
+  .seg button {
+    border: none; background: transparent; color: #cbd5e1;
+    height: 26px; padding: 0 8px; border-radius: 6px;
+    font-size: 11.5px; font-weight: 600; line-height: 1;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .seg button:hover { background: rgba(239, 68, 68, 0.35); color: #fff; }
+  .seg button.active { background: rgba(255, 255, 255, 0.18); color: #fff; }
+  .sep { width: 1px; height: 22px; background: rgba(255, 255, 255, 0.14); flex-shrink: 0; }
+  .dot {
+    width: 9px; height: 9px; border-radius: 50%; background: #ef4444;
+    box-shadow: 0 0 8px #ef4444; animation: pulse 1s infinite; flex-shrink: 0;
+  }
+  .dot.paused { background: #f59e0b; box-shadow: none; animation: none; }
+  @keyframes pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+  .timer {
+    font-variant-numeric: tabular-nums; font-size: 12.5px; font-weight: 700;
+    padding: 0 4px; flex-shrink: 0;
+  }
+  .hidden { display: none !important; }
+  .err { font-size: 12px; color: #fca5a5; max-width: 560px; overflow: hidden; text-overflow: ellipsis; padding: 0 4px; }
+</style>
+</head>
+<body>
+  <div id="bar">
+    <span class="grip" data-tauri-drag-region title="Drag bar">⋮⋮</span>
+
+    <!-- Ready state: clicking Record OR any timed length (5s/10s/15s/30s) starts recording immediately! -->
+    <div id="g-ready" class="group">
+      <button class="btn btn-rec" id="btn-rec" title="Start recording now (manual stop)">● Record</button>
+      <div class="sep"></div>
+
+      <div class="seg" id="seg-len" title="Click a length to start recording for that duration immediately">
+        <button data-len="5">5s</button>
+        <button data-len="10">10s</button>
+        <button data-len="15">15s</button>
+        <button data-len="30">30s</button>
+      </div>
+
+      <div class="seg" id="seg-fmt" title="Output format copied to clipboard">
+        <button data-fmt="mp4" class="active">MP4</button>
+        <button data-fmt="gif">GIF</button>
+      </div>
+
+      <div class="sep"></div>
+      <button class="btn btn-on" id="btn-pc" title="Toggle PC system audio in clip">🔊 PC Audio</button>
+      <button class="btn btn-off" id="btn-mic" title="Toggle Microphone in clip">🎙 Mic</button>
+      <button class="btn btn-icon btn-danger" id="btn-cancel" title="Cancel (Esc)">✕</button>
+    </div>
+
+    <!-- Starting feedback -->
+    <div id="g-starting" class="group hidden">
+      <span class="dot"></span>
+      <span style="font-size:12px;font-weight:600;color:#f8fafc;padding:0 6px;">Starting…</span>
+    </div>
+
+    <!-- Active recording state -->
+    <div id="g-rec" class="group hidden">
+      <span class="dot" id="rec-dot"></span>
+      <span class="timer" id="rec-timer">00:00</span>
+      <div class="sep"></div>
+      <button class="btn" id="btn-pause" title="Pause / Resume">⏸ Pause</button>
+      <button class="btn btn-stop" id="btn-stop" title="Stop & copy to clipboard (Win+Shift+R)">■ Stop</button>
+      <button class="btn btn-icon btn-danger" id="btn-discard" title="Discard recording">🗑</button>
+    </div>
+
+    <!-- Saving / copying state -->
+    <div id="g-save" class="group hidden">
+      <span style="font-size:12px;font-weight:600;color:#93c5fd;padding:0 8px;">Copying clip…</span>
+    </div>
+
+    <!-- Error state -->
+    <div id="g-err" class="group hidden">
+      <span id="err" class="err"></span>
+      <button class="btn btn-icon btn-danger" id="btn-err-close">✕</button>
+    </div>
+  </div>
+
+<script>
+  const { invoke } = window.__TAURI__.core;
+  const { listen } = window.__TAURI__.event;
+
+  let opts = { pcAudio: true, micAudio: false, format: "mp4", maxSec: 0 };
+  let paused = false;
+  let startedAt = 0;
+  let accumMs = 0;
+  let timerId = null;
+  let stopping = false;
+  let starting = false;
+
+  const gReady = document.getElementById("g-ready");
+  const gStarting = document.getElementById("g-starting");
+  const gRec = document.getElementById("g-rec");
+  const gSave = document.getElementById("g-save");
+  const gErr = document.getElementById("g-err");
+  const btnPc = document.getElementById("btn-pc");
+  const btnMic = document.getElementById("btn-mic");
+  const btnPause = document.getElementById("btn-pause");
+  const recDot = document.getElementById("rec-dot");
+  const recTimer = document.getElementById("rec-timer");
+  const errEl = document.getElementById("err");
+
+  function setView(v) {
+    gReady.classList.toggle("hidden", v !== "ready");
+    gStarting.classList.toggle("hidden", v !== "starting");
+    gRec.classList.toggle("hidden", v !== "rec");
+    gSave.classList.toggle("hidden", v !== "save");
+    gErr.classList.toggle("hidden", v !== "err");
+  }
+
+  function showErr(m) {
+    errEl.textContent = String(m || "Recording failed");
+    setView("err");
+  }
+
+  function syncUI() {
+    btnPc.className = "btn " + (opts.pcAudio ? "btn-on" : "btn-off");
+    btnPc.textContent = opts.pcAudio ? "🔊 PC Audio" : "🔇 PC Audio";
+    btnMic.className = "btn " + (opts.micAudio ? "btn-on" : "btn-off");
+    btnMic.textContent = opts.micAudio ? "🎙 Mic On" : "🎙 Mic";
+    document.querySelectorAll("#seg-fmt button").forEach((b) => {
+      b.classList.toggle("active", b.dataset.fmt === opts.format);
+    });
+    invoke("set_clip_options", { options: opts }).catch(() => {});
+  }
+
+  function fmt(sec) {
+    const s = Math.max(0, Math.floor(sec));
+    return `${String(Math.floor(s / 60)).padStart(2, "0")}:${String(s % 60).padStart(2, "0")}`;
+  }
+
+  // Clicking 5s / 10s / 15s / 30s starts recording IMMEDIATELY for that exact length!
+  document.querySelectorAll("#seg-len button").forEach((b) => {
+    b.addEventListener("click", () => {
+      opts.maxSec = Number(b.dataset.len);
+      doStart();
+    });
+  });
+
+  document.querySelectorAll("#seg-fmt button").forEach((b) => {
+    b.addEventListener("click", () => {
+      opts.format = b.dataset.fmt;
+      syncUI();
+    });
+  });
+
+  btnPc.addEventListener("click", () => { opts.pcAudio = !opts.pcAudio; syncUI(); });
+  btnMic.addEventListener("click", () => { opts.micAudio = !opts.micAudio; syncUI(); });
+  document.getElementById("btn-cancel").addEventListener("click", () => invoke("cancel_selection"));
+  document.getElementById("btn-err-close").addEventListener("click", () => setView("ready"));
+
+  async function doStop() {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(timerId);
+    setView("save");
+    try {
+      await invoke("stop_recording");
+    } catch (e) {
+      showErr(e);
+    } finally {
+      stopping = false;
+    }
+  }
+
+  async function doStart() {
+    if (starting || stopping) return;
+    starting = true;
+    setView("starting");
+    try {
+      await invoke("start_recording", { options: opts });
+      paused = false;
+      stopping = false;
+      accumMs = 0;
+      startedAt = Date.now();
+      recDot.classList.remove("paused");
+      btnPause.textContent = "⏸ Pause";
+      recTimer.textContent = opts.maxSec > 0 ? `00:00 / ${fmt(opts.maxSec)}` : "00:00";
+      setView("rec");
+      clearInterval(timerId);
+      timerId = setInterval(() => {
+        const ms = accumMs + (paused ? 0 : Date.now() - startedAt);
+        const sec = ms / 1000;
+        recTimer.textContent = opts.maxSec > 0 ? `${fmt(sec)} / ${fmt(opts.maxSec)}` : fmt(sec);
+        if (opts.maxSec > 0 && sec >= opts.maxSec) {
+          doStop();
+        }
+      }, 150);
+    } catch (e) {
+      showErr(e);
+    } finally {
+      starting = false;
+    }
+  }
+
+  document.getElementById("btn-rec").addEventListener("click", () => {
+    opts.maxSec = 0;
+    doStart();
+  });
+  document.getElementById("btn-stop").addEventListener("click", doStop);
+
+  btnPause.addEventListener("click", async () => {
+    try {
+      const next = await invoke("toggle_pause");
+      if (next && !paused) accumMs += Date.now() - startedAt;
+      else if (!next && paused) startedAt = Date.now();
+      paused = next;
+      recDot.classList.toggle("paused", paused);
+      btnPause.textContent = paused ? "▶ Resume" : "⏸ Pause";
+    } catch (e) {
+      showErr(e);
+    }
+  });
+
+  document.getElementById("btn-discard").addEventListener("click", () => {
+    clearInterval(timerId);
+    invoke("discard_recording");
+    setView("ready");
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (!gReady.classList.contains("hidden")) {
+      if (e.key === "Escape") invoke("cancel_selection");
+      else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        opts.maxSec = 0;
+        doStart();
+      }
+    }
+  });
+
+  listen("toolbar-ready", (ev) => {
+    clearInterval(timerId);
+    stopping = false;
+    starting = false;
+    if (ev.payload?.options) opts = { ...opts, ...ev.payload.options };
+    syncUI();
+    setView("ready");
+  });
+</script>
+</body>
+</html>
