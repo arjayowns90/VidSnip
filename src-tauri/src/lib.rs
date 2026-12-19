@@ -48,11 +48,9 @@ fn rects_overlap(ax: i32, ay: i32, aw: i32, ah: i32, bx: i32, by: i32, bw: i32, 
     ax < bx + bw && ax + aw > bx && ay < by + bh && ay + ah > by
 }
 
-/// Compute a toolbar position strictly OUTSIDE `norm` when possible:
-/// 1) above -> below -> right -> left on the target monitor,
-/// 2) else on any adjacent monitor (near the shared edge at the top) so full-screen recordings
-///    on multi-monitor rigs keep live Pause/Stop controls visible with ZERO UI inside the capture,
-/// 3) else top-center of the target monitor with `overlaps = true` (single-monitor full-screen).
+/// Compute a toolbar position strictly OUTSIDE `norm` on the SAME monitor (above -> below -> right -> left).
+/// If the selection fills the monitor, place the Ready bar right at top-center of the selected monitor
+/// with `overlaps = true` so the user ALWAYS sees Record / 5s / 10s / Audio controls right in front of them!
 fn place_toolbar_outside(
     norm: &Rect,
     tb_w: i32,
@@ -102,8 +100,22 @@ fn place_toolbar_outside(
             return (x, y, false);
         }
     }
-    // 5. Full-monitor capture on a multi-monitor setup: park controls on an adjacent monitor
-    //    near the shared edge so Play/Pause/Stop stay live and clickable with ZERO capture overlap!
+    // 5. Full-monitor capture: keep Ready bar right at top-center of the selected monitor!
+    //    Only once Record is clicked does it park on an adjacent monitor (or hide on single-monitor).
+    (ideal_x, my + 18, true)
+}
+
+/// Find a non-overlapping spot on an adjacent monitor to park live Pause/Stop controls while
+/// recording full screen on `target_idx`.
+fn find_adjacent_monitor_toolbar_pos(
+    norm: &Rect,
+    tb_w: i32,
+    tb_h: i32,
+    target_idx: u32,
+    monitors: &[MonitorInfo],
+) -> Option<(i32, i32)> {
+    let nw = norm.width as i32;
+    let nh = norm.height as i32;
     for m in monitors {
         if m.index == target_idx {
             continue;
@@ -115,23 +127,19 @@ fn place_toolbar_outside(
         if omw < tb_w + 16 || omh < tb_h + 16 {
             continue;
         }
-        // Anchor near the side closest to the captured monitor so the mouse barely has to travel.
         let x = if omx + omw <= norm.x {
-            // Other monitor is to the LEFT of capture -> align near its right edge
             (omx + omw - tb_w - 16).max(omx + 8)
         } else if omx >= norm.x + nw {
-            // Other monitor is to the RIGHT of capture -> align near its left edge
             omx + 16
         } else {
             (omx + (omw - tb_w) / 2).clamp(omx + 8, (omx + omw - tb_w - 8).max(omx + 8))
         };
         let y = omy + 18;
         if !rects_overlap(x, y, tb_w, tb_h, norm.x, norm.y, nw, nh) {
-            return (x, y, false);
+            return Some((x, y));
         }
     }
-    // 6. Single-monitor full-screen capture: show at top while picking options, auto-hide during rec.
-    (ideal_x, my + 12, true)
+    None
 }
 
 #[derive(Default)]
@@ -586,19 +594,38 @@ async fn start_recording(
     let pc = options.pc_audio;
     let mic = options.mic_audio;
 
-    // Only hide toolbar/border on single-monitor full-screen capture where no outside space exists.
-    let hid_for_fullscreen = state.toolbar_overlaps_capture.load(Ordering::SeqCst);
-    if hid_for_fullscreen {
-        if let Some(tb) = app.get_webview_window("toolbar") {
-            let _ = tb.hide();
-        }
+    // If the toolbar overlaps the capture area (full-screen capture), move live Pause/Stop controls
+    // onto an adjacent monitor if one exists (zero UI in capture!), else hide until Win+Shift+R.
+    let overlaps_capture = state.toolbar_overlaps_capture.load(Ordering::SeqCst);
+    let mut moved_to_adjacent = false;
+    let mut hid_for_fullscreen = false;
+    let mut prev_tb_pos: Option<(i32, i32)> = None;
+    if overlaps_capture {
         if let Some(bw) = app.get_webview_window("border") {
             let _ = bw.hide();
+        }
+        if let Some(tb) = app.get_webview_window("toolbar") {
+            let sf = tb.scale_factor().unwrap_or(1.0);
+            let tb_w = (700.0 * sf).round() as i32;
+            let tb_h = (56.0 * sf).round() as i32;
+            if let Ok(p) = tb.outer_position() {
+                prev_tb_pos = Some((p.x, p.y));
+            }
+            if let Some((ax, ay)) =
+                find_adjacent_monitor_toolbar_pos(&rect, tb_w, tb_h, target.output_idx, &layout.monitors)
+            {
+                let _ = tb.set_position(PhysicalPosition::new(ax, ay));
+                pin_topmost_no_activate(&tb);
+                moved_to_adjacent = true;
+            } else {
+                let _ = tb.hide();
+                hid_for_fullscreen = true;
+            }
         }
         std::thread::sleep(Duration::from_millis(60));
     }
 
-    // Run FFmpeg / WASAPI startup off the main UI thread so the bar responds instantaneously!
+    // Run DXGI / FFmpeg / WASAPI startup off the main UI thread so the bar responds instantaneously!
     let rec_res =
         tauri::async_runtime::spawn_blocking(move || ActiveRecording::start(target, fps, pc, mic))
             .await
@@ -608,13 +635,18 @@ async fn start_recording(
         Ok(r) => r,
         Err(e) => {
             log_line(&format!("start_recording: ERROR {e}"));
-            // Never leave the user stranded with a vanished UI if startup fails!
-            if hid_for_fullscreen {
+            // Never leave the user stranded with a vanished/displaced UI if startup fails!
+            if overlaps_capture {
                 if let Some(bw) = app.get_webview_window("border") {
                     let _ = bw.show();
                     pin_topmost_no_activate(&bw);
                 }
                 if let Some(tb) = app.get_webview_window("toolbar") {
+                    if moved_to_adjacent {
+                        if let Some((px, py)) = prev_tb_pos {
+                            let _ = tb.set_position(PhysicalPosition::new(px, py));
+                        }
+                    }
                     let _ = tb.show();
                     pin_topmost_no_activate(&tb);
                 }
@@ -775,7 +807,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fullscreen_toolbar_spills_onto_adjacent_monitor_without_overlap() {
+    fn fullscreen_ready_bar_stays_on_selected_monitor_and_recording_spills_to_adjacent() {
         let mons = vec![
             MonitorInfo {
                 index: 0, hmonitor: 1, name: "DISPLAY1".into(),
@@ -789,10 +821,15 @@ mod tests {
             },
         ];
         let full = Rect { x: 0, y: 0, width: 5120, height: 1440 };
-        let (x, y, overlaps) = place_toolbar_outside(&full, 700, 56, 0, &mons);
-        assert!(!overlaps, "must place controls on adjacent monitor without overlapping capture");
-        assert!(x >= -1080 && x + 700 <= 0, "expected toolbar inside DISPLAY2, got x={x}");
-        assert_eq!(y, 18);
+        // Ready bar stays right at top-center of DISPLAY1 so user sees Record controls immediately!
+        let (rx, ry, overlaps) = place_toolbar_outside(&full, 700, 56, 0, &mons);
+        assert!(overlaps);
+        assert_eq!(rx, (5120 - 700) / 2);
+        assert_eq!(ry, 18);
+        // Once Record is clicked, live Pause/Stop controls park cleanly on DISPLAY2 near shared edge!
+        let (ax, ay) = find_adjacent_monitor_toolbar_pos(&full, 700, 56, 0, &mons).unwrap();
+        assert!(ax >= -1080 && ax + 700 <= 0, "expected adjacent toolbar inside DISPLAY2, got x={ax}");
+        assert_eq!(ay, 18);
     }
 
     #[test]
