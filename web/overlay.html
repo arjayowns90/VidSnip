@@ -18,7 +18,21 @@
     position: fixed; display: none; pointer-events: none;
     border: 2px solid #ffffff;
     box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.75), 0 0 18px rgba(239, 68, 68, 0.35);
+    z-index: 10;
   }
+  #sel-box.interactive { pointer-events: auto; cursor: move; }
+  .handle {
+    position: absolute; width: 12px; height: 12px;
+    background: #ffffff; border: 2px solid #ef4444; border-radius: 3px;
+    box-shadow: 0 2px 6px rgba(0,0,0,0.55);
+    display: none;
+  }
+  #sel-box.interactive .handle { display: block; }
+  .h-nw { left: -6px; top: -6px; cursor: nwse-resize; }
+  .h-ne { right: -6px; top: -6px; cursor: nesw-resize; }
+  .h-sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
+  .h-se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+
   #sel-badge {
     position: fixed; display: none; pointer-events: none;
     background: rgba(18, 22, 30, 0.92);
@@ -26,27 +40,61 @@
     border-radius: 6px; padding: 4px 9px; font-size: 12px; font-weight: 600;
     color: #f8fafc; backdrop-filter: blur(12px);
     box-shadow: 0 4px 14px rgba(0, 0, 0, 0.45);
+    white-space: nowrap; z-index: 15;
+  }
+  #ratio-confirm {
+    position: fixed; display: none; z-index: 25;
+    border: 1px solid rgba(255,255,255,0.2); border-radius: 10px;
+    background: #ef4444; color: #fff;
+    padding: 8px 16px; font-size: 13px; font-weight: 700;
+    cursor: pointer; box-shadow: 0 8px 24px rgba(0,0,0,0.55);
+    transition: background 0.12s, transform 0.1s;
     white-space: nowrap;
   }
+  #ratio-confirm:hover { background: #dc2626; }
+
   #mode-bar {
     position: fixed; top: 18px; left: 50%; transform: translateX(-50%);
     display: flex; align-items: center; gap: 6px; padding: 6px 8px;
-    background: rgba(20, 24, 34, 0.92);
+    background: rgba(20, 24, 34, 0.94);
     border: 1px solid rgba(255, 255, 255, 0.14);
     border-radius: 12px; backdrop-filter: blur(16px);
     box-shadow: 0 10px 30px rgba(0, 0, 0, 0.5);
-    cursor: default; z-index: 20;
+    cursor: default; z-index: 30;
   }
   .mode-btn {
     border: none; background: transparent; color: #cbd5e1;
     padding: 7px 13px; border-radius: 8px; font-size: 13px; font-weight: 600;
     cursor: pointer; display: flex; align-items: center; gap: 6px;
-    transition: background 0.12s, color 0.12s;
+    transition: background 0.12s, color 0.12s; white-space: nowrap;
   }
   .mode-btn:hover { background: rgba(255, 255, 255, 0.08); color: #fff; }
   .mode-btn.active { background: #ef4444; color: #fff; }
   .mode-sep { width: 1px; height: 22px; background: rgba(255, 255, 255, 0.12); margin: 0 2px; }
-  .hint { font-size: 12px; color: #94a3b8; padding: 0 8px; }
+  .hint { font-size: 12px; color: #94a3b8; padding: 0 8px; white-space: nowrap; }
+
+  .ratio-wrap { position: relative; }
+  .dropdown {
+    position: absolute; top: calc(100% + 8px); left: 0; min-width: 215px;
+    background: rgba(18, 22, 32, 0.98);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    border-radius: 11px; padding: 5px;
+    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.65);
+    display: flex; flex-direction: column; gap: 2px;
+    z-index: 40;
+  }
+  .dropdown.hidden { display: none; }
+  .dd-item {
+    border: none; background: transparent; color: #e2e8f0;
+    padding: 8px 11px; border-radius: 8px; font-size: 12.5px; font-weight: 600;
+    cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    text-align: left; transition: background 0.1s, color 0.1s;
+  }
+  .dd-item:hover { background: rgba(255, 255, 255, 0.1); color: #fff; }
+  .dd-item.active { background: rgba(239, 68, 68, 0.22); color: #fff; }
+  .dd-sub { font-size: 11px; font-weight: 500; color: #94a3b8; }
+  .dd-item.active .dd-sub { color: #fca5a5; }
+  .dd-sep { height: 1px; background: rgba(255, 255, 255, 0.1); margin: 3px 6px; }
 </style>
 </head>
 <body>
@@ -57,13 +105,43 @@
     <div id="dim-left" class="dim-bar" style="display:none;"></div>
     <div id="dim-right" class="dim-bar" style="display:none;"></div>
   </div>
-  <div id="sel-box"></div>
+  <div id="sel-box">
+    <div class="handle h-nw" data-handle="nw"></div>
+    <div class="handle h-ne" data-handle="ne"></div>
+    <div class="handle h-sw" data-handle="sw"></div>
+    <div class="handle h-se" data-handle="se"></div>
+  </div>
   <div id="sel-badge"></div>
+  <button id="ratio-confirm" title="Confirm area (Enter)">✓ Use Area</button>
 
   <div id="mode-bar">
     <button class="mode-btn active" data-mode="region" title="Drag a rectangle to record">▢ Region</button>
     <button class="mode-btn" data-mode="window" title="Click any open window to record">❏ Window</button>
     <button class="mode-btn" data-mode="fullscreen" title="Click any display for full-screen capture">⛶ Full Screen</button>
+
+    <div class="ratio-wrap">
+      <button class="mode-btn" id="btn-ratio" title="Record in a preset aspect ratio (9:16, 16:9, 21:9)">⊞ Ratio ▾</button>
+      <div class="dropdown hidden" id="ratio-menu">
+        <button class="dd-item" data-ratio="9:16">
+          <span>📱 9:16 Phone</span>
+          <span class="dd-sub">Vertical</span>
+        </button>
+        <button class="dd-item" data-ratio="16:9">
+          <span>🖥 16:9 Desktop</span>
+          <span class="dd-sub">Standard</span>
+        </button>
+        <button class="dd-item" data-ratio="21:9">
+          <span>🎬 21:9 Ultrawide</span>
+          <span class="dd-sub">Cinema</span>
+        </button>
+        <div class="dd-sep"></div>
+        <button class="dd-item" data-ratio="free">
+          <span>▢ Free Region</span>
+          <span class="dd-sub">Custom</span>
+        </button>
+      </div>
+    </div>
+
     <div class="mode-sep"></div>
     <span class="hint" id="mode-hint">Drag to select recording area</span>
     <button class="mode-btn" id="btn-settings" title="Clip History & Settings">⚙</button>
@@ -74,10 +152,16 @@
   const { invoke } = window.__TAURI__.core;
   const { listen } = window.__TAURI__.event;
 
+  const RATIOS = {
+    "9:16": { w: 9, h: 16, val: 9 / 16, name: "9:16 Phone" },
+    "16:9": { w: 16, h: 9, val: 16 / 9, name: "16:9 Desktop" },
+    "21:9": { w: 21, h: 9, val: 21 / 9, name: "21:9 Ultrawide" },
+  };
+
   let layout = { virtualX: 0, virtualY: 0, virtualWidth: window.innerWidth, virtualHeight: window.innerHeight, monitors: [], windows: [] };
-  let mode = "region";
-  let dragging = false;
-  let startX = 0, startY = 0;
+  let mode = "region"; // "region" | "window" | "fullscreen" | "ratio"
+  let activeRatioKey = null; // "9:16" | "16:9" | "21:9" | null
+  let dragOp = null; // null | { kind: "draw", startX, startY } | { kind: "move", offX, offY, orig } | { kind: "resize", handle, anchorX, anchorY, monCss }
   let curRect = null; // client CSS coordinates
 
   const dimFull = document.getElementById("dim-full");
@@ -87,8 +171,11 @@
   const dimRight = document.getElementById("dim-right");
   const selBox = document.getElementById("sel-box");
   const selBadge = document.getElementById("sel-badge");
+  const ratioConfirm = document.getElementById("ratio-confirm");
   const modeBar = document.getElementById("mode-bar");
   const modeHint = document.getElementById("mode-hint");
+  const btnRatio = document.getElementById("btn-ratio");
+  const ratioMenu = document.getElementById("ratio-menu");
 
   function dpr() { return window.devicePixelRatio || 1; }
 
@@ -112,15 +199,45 @@
     };
   }
 
+  function monitorAt(px, py) {
+    return (
+      (layout.monitors || []).find(
+        (m) => px >= m.x && px < m.x + m.width && py >= m.y && py < m.y + m.height
+      ) ||
+      (layout.monitors || []).find((m) => m.primary) ||
+      (layout.monitors || [])[0] ||
+      null
+    );
+  }
+
+  function monitorAtCss(cx, cy) {
+    const s = dpr();
+    return monitorAt(cx * s + layout.virtualX, cy * s + layout.virtualY);
+  }
+
+  function windowAt(px, py) {
+    return (
+      (layout.windows || []).find(
+        (w) => px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height
+      ) || null
+    );
+  }
+
+  function closeRatioMenu() {
+    ratioMenu.classList.add("hidden");
+  }
+
   function clearBox() {
     curRect = null;
     dimFull.style.display = "block";
     dimTop.style.display = dimBottom.style.display = dimLeft.style.display = dimRight.style.display = "none";
     selBox.style.display = "none";
+    selBox.classList.remove("interactive");
     selBadge.style.display = "none";
+    ratioConfirm.style.display = "none";
   }
 
-  function drawCutout(r, labelText) {
+  function drawCutout(r, labelText, interactive = false) {
     curRect = r;
     const vw = window.innerWidth;
     const vh = window.innerHeight;
@@ -138,58 +255,103 @@
     dimRight.style.cssText = `left:${x1}px;top:${y0}px;width:${Math.max(0, vw - x1)}px;height:${y1 - y0}px;`;
 
     selBox.style.display = "block";
+    selBox.classList.toggle("interactive", interactive);
     selBox.style.left = x0 + "px";
     selBox.style.top = y0 + "px";
     selBox.style.width = (x1 - x0) + "px";
     selBox.style.height = (y1 - y0) + "px";
 
     const phys = cssToPhys({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
-    selBadge.textContent = labelText || `${phys.width} × ${phys.height}`;
+    const evenW = phys.width & ~1;
+    const evenH = phys.height & ~1;
+    selBadge.textContent = labelText || (activeRatioKey ? `${activeRatioKey} · ${evenW} × ${evenH}` : `${evenW} × ${evenH}`);
     selBadge.style.display = "block";
-    selBadge.style.left = Math.min(vw - 170, Math.max(10, x0 + 6)) + "px";
-    selBadge.style.top = (y0 > 40 ? y0 - 34 : y1 + 8) + "px";
+    selBadge.style.left = Math.min(vw - 200, Math.max(10, x0 + 10)) + "px";
+    selBadge.style.top = (y0 > 80 ? y0 - 34 : Math.min(vh - 38, y0 + 10)) + "px";
+
+    if (interactive) {
+      ratioConfirm.style.display = "block";
+      const btnW = 112;
+      const cx = Math.max(12, Math.min(vw - btnW - 12, Math.round((x0 + x1) / 2 - btnW / 2)));
+      const cy = y1 < vh - 56 ? y1 + 12 : Math.max(76, y1 - 52);
+      ratioConfirm.style.left = cx + "px";
+      ratioConfirm.style.top = cy + "px";
+    } else {
+      ratioConfirm.style.display = "none";
+    }
   }
 
-  function monitorAt(px, py) {
-    return (
-      (layout.monitors || []).find(
-        (m) => px >= m.x && px < m.x + m.width && py >= m.y && py < m.y + m.height
-      ) ||
-      (layout.monitors || []).find((m) => m.primary) ||
-      (layout.monitors || [])[0] ||
-      null
-    );
-  }
-
-  function windowAt(px, py) {
-    return (
-      (layout.windows || []).find(
-        (w) => px >= w.x && px <= w.x + w.width && py >= w.y && py <= w.y + w.height
-      ) || null
-    );
+  function updateRatioButtons() {
+    btnRatio.classList.toggle("active", mode === "ratio" && Boolean(activeRatioKey));
+    btnRatio.textContent = activeRatioKey ? `⊞ ${activeRatioKey} ▾` : "⊞ Ratio ▾";
+    document.querySelectorAll("#ratio-menu .dd-item").forEach((b) => {
+      const key = b.dataset.ratio;
+      b.classList.toggle("active", (mode === "ratio" && key === activeRatioKey) || (mode === "region" && key === "free"));
+    });
   }
 
   function setMode(next) {
     mode = next;
-    dragging = false;
+    if (next !== "ratio") activeRatioKey = null;
+    dragOp = null;
+    closeRatioMenu();
     clearBox();
     document.querySelectorAll(".mode-btn[data-mode]").forEach((b) => {
       b.classList.toggle("active", b.dataset.mode === next);
     });
-    document.body.style.cursor = next === "region" ? "crosshair" : "pointer";
+    updateRatioButtons();
+    document.body.style.cursor = next === "region" || next === "ratio" ? "crosshair" : "pointer";
     modeHint.textContent =
       next === "region" ? "Drag to select recording area" :
       next === "window" ? "Click any open window to capture" :
-      "Click a display to record full screen";
+      next === "fullscreen" ? "Click a display to record full screen" :
+      "Drag box to move · corners to resize · Enter to confirm";
 
-    // Immediately highlight the current monitor in Full Screen mode so clicking works right away!
     if (next === "fullscreen") {
       const hit = monitorAt(layout.cursorX ?? 0, layout.cursorY ?? 0);
       if (hit) {
         const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
-        drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`);
+        drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`, false);
       }
     }
+  }
+
+  function selectRatioPreset(key) {
+    if (key === "free" || !RATIOS[key]) {
+      setMode("region");
+      return;
+    }
+    mode = "ratio";
+    activeRatioKey = key;
+    dragOp = null;
+    closeRatioMenu();
+    document.querySelectorAll(".mode-btn[data-mode]").forEach((b) => b.classList.remove("active"));
+    updateRatioButtons();
+    document.body.style.cursor = "crosshair";
+    modeHint.textContent = "Drag box to move · corners to resize · click Use Area or Enter";
+
+    // Fit cleanly centered on the monitor under the cursor!
+    const mon = monitorAt(layout.cursorX ?? 0, layout.cursorY ?? 0);
+    if (!mon) return;
+    const ratio = RATIOS[key].val;
+    let pw = mon.width;
+    let ph = Math.round(pw / ratio);
+    if (ph > mon.height) {
+      ph = mon.height;
+      pw = Math.round(ph * ratio);
+    }
+    pw = Math.min(mon.width, pw & ~1);
+    ph = Math.min(mon.height, ph & ~1);
+    const px = mon.x + Math.round((mon.width - pw) / 2);
+    const py = mon.y + Math.round((mon.height - ph) / 2);
+    const cr = physToCss(px, py, pw, ph);
+    drawCutout(cr, `${key} · ${pw} × ${ph}`, true);
+  }
+
+  function confirmCurrentRatioBox() {
+    if (!curRect) return;
+    const phys = cssToPhys(curRect);
+    invoke("confirm_selection", { rect: phys });
   }
 
   document.querySelectorAll(".mode-btn[data-mode]").forEach((btn) => {
@@ -199,37 +361,92 @@
     });
   });
 
+  btnRatio.addEventListener("click", (e) => {
+    e.stopPropagation();
+    ratioMenu.classList.toggle("hidden");
+  });
+
+  document.querySelectorAll("#ratio-menu .dd-item").forEach((item) => {
+    item.addEventListener("click", (e) => {
+      e.stopPropagation();
+      selectRatioPreset(item.dataset.ratio);
+    });
+  });
+
+  ratioConfirm.addEventListener("click", (e) => {
+    e.stopPropagation();
+    confirmCurrentRatioBox();
+  });
+
+  selBox.addEventListener("dblclick", (e) => {
+    if (mode === "ratio") {
+      e.stopPropagation();
+      confirmCurrentRatioBox();
+    }
+  });
+
   document.getElementById("btn-settings").addEventListener("click", (e) => {
     e.stopPropagation();
+    closeRatioMenu();
     invoke("open_settings");
   });
 
   document.getElementById("btn-cancel").addEventListener("click", (e) => {
     e.stopPropagation();
+    closeRatioMenu();
     invoke("cancel_selection");
   });
 
-  function isInsideModeBar(e) {
-    return modeBar.contains(e.target);
+  function isInsideUi(e) {
+    return modeBar.contains(e.target) || ratioConfirm.contains(e.target);
   }
 
   window.addEventListener("mousedown", (e) => {
     if (e.button === 2) {
       e.preventDefault();
-      dragging = false;
+      dragOp = null;
+      closeRatioMenu();
       clearBox();
       invoke("cancel_selection");
       return;
     }
-    if (e.button !== 0 || isInsideModeBar(e)) return;
+    if (!modeBar.contains(e.target)) closeRatioMenu();
+    if (e.button !== 0 || isInsideUi(e)) return;
+
+    if (mode === "ratio" && activeRatioKey) {
+      const handleEl = e.target.closest?.(".handle");
+      if (handleEl && curRect) {
+        const h = handleEl.dataset.handle;
+        const anchorX = (h === "nw" || h === "sw") ? (curRect.x + curRect.w) : curRect.x;
+        const anchorY = (h === "nw" || h === "ne") ? (curRect.y + curRect.h) : curRect.y;
+        const mon = monitorAtCss(curRect.x + curRect.w / 2, curRect.y + curRect.h / 2);
+        const monCss = mon ? physToCss(mon.x, mon.y, mon.width, mon.height) : { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+        dragOp = { kind: "resize", handle: h, anchorX, anchorY, monCss };
+        return;
+      }
+      if (e.target === selBox && curRect) {
+        dragOp = {
+          kind: "move",
+          offX: e.clientX - curRect.x,
+          offY: e.clientY - curRect.y,
+          w: curRect.w,
+          h: curRect.h,
+        };
+        return;
+      }
+      // Dragging outside the box draws a brand-new ratio-locked rectangle!
+      const mon = monitorAtCss(e.clientX, e.clientY);
+      const monCss = mon ? physToCss(mon.x, mon.y, mon.width, mon.height) : { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+      dragOp = { kind: "draw-ratio", startX: e.clientX, startY: e.clientY, monCss };
+      drawCutout({ x: e.clientX, y: e.clientY, w: 4, h: 4 }, null, false);
+      return;
+    }
+
     if (mode === "region") {
-      dragging = true;
-      startX = e.clientX;
-      startY = e.clientY;
-      drawCutout({ x: startX, y: startY, w: 2, h: 2 });
+      dragOp = { kind: "draw", startX: e.clientX, startY: e.clientY };
+      drawCutout({ x: e.clientX, y: e.clientY, w: 2, h: 2 }, null, false);
     } else if (mode === "fullscreen") {
-      const s = dpr();
-      const hit = monitorAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
+      const hit = monitorAtCss(e.clientX, e.clientY);
       if (hit) {
         invoke("confirm_selection", {
           rect: { x: hit.x, y: hit.y, width: hit.width, height: hit.height },
@@ -250,54 +467,110 @@
 
   window.addEventListener("contextmenu", (e) => e.preventDefault());
 
+  function buildRatioRect(ax, ay, cx, cy, ratio, monCss) {
+    const dx = cx - ax;
+    const dy = cy - ay;
+    const sx = dx >= 0 ? 1 : -1;
+    const sy = dy >= 0 ? 1 : -1;
+    let w = Math.abs(dx);
+    let h = Math.abs(dy);
+    if (w / Math.max(1, h) > ratio) {
+      h = w / ratio;
+    } else {
+      w = h * ratio;
+    }
+    // Clamp inside monitor bounds while preserving exact ratio
+    const maxW = sx > 0 ? (monCss.x + monCss.w - ax) : (ax - monCss.x);
+    const maxH = sy > 0 ? (monCss.y + monCss.h - ay) : (ay - monCss.y);
+    if (w > maxW) { w = maxW; h = w / ratio; }
+    if (h > maxH) { h = maxH; w = h * ratio; }
+    w = Math.max(32, w);
+    h = Math.max(32, w / ratio);
+    const x = sx > 0 ? ax : ax - w;
+    const y = sy > 0 ? ay : ay - h;
+    return { x, y, w, h };
+  }
+
   window.addEventListener("mousemove", (e) => {
-    if (isInsideModeBar(e) && !dragging) return;
-    if (mode === "region") {
-      if (!dragging) return;
-      const x = Math.min(startX, e.clientX);
-      const y = Math.min(startY, e.clientY);
-      const w = Math.abs(e.clientX - startX);
-      const h = Math.abs(e.clientY - startY);
-      drawCutout({ x, y, w, h });
-    } else if (mode === "window") {
+    if (isInsideUi(e) && !dragOp) return;
+
+    if (dragOp) {
+      if (dragOp.kind === "draw") {
+        const x = Math.min(dragOp.startX, e.clientX);
+        const y = Math.min(dragOp.startY, e.clientY);
+        const w = Math.abs(e.clientX - dragOp.startX);
+        const h = Math.abs(e.clientY - dragOp.startY);
+        drawCutout({ x, y, w, h }, null, false);
+      } else if (dragOp.kind === "move") {
+        const mon = monitorAtCss(e.clientX, e.clientY);
+        const mc = mon ? physToCss(mon.x, mon.y, mon.width, mon.height) : { x: 0, y: 0, w: window.innerWidth, h: window.innerHeight };
+        const nx = Math.max(mc.x, Math.min(mc.x + mc.w - dragOp.w, e.clientX - dragOp.offX));
+        const ny = Math.max(mc.y, Math.min(mc.y + mc.h - dragOp.h, e.clientY - dragOp.offY));
+        drawCutout({ x: nx, y: ny, w: dragOp.w, h: dragOp.h }, null, true);
+      } else if (dragOp.kind === "resize" && activeRatioKey) {
+        const r = buildRatioRect(dragOp.anchorX, dragOp.anchorY, e.clientX, e.clientY, RATIOS[activeRatioKey].val, dragOp.monCss);
+        drawCutout(r, null, true);
+      } else if (dragOp.kind === "draw-ratio" && activeRatioKey) {
+        const r = buildRatioRect(dragOp.startX, dragOp.startY, e.clientX, e.clientY, RATIOS[activeRatioKey].val, dragOp.monCss);
+        drawCutout(r, null, false);
+      }
+      return;
+    }
+
+    if (mode === "window") {
       const s = dpr();
       const hit = windowAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
       if (hit) {
         const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
-        drawCutout(cr, `${hit.title.slice(0, 34)} (${hit.width}×${hit.height})`);
+        drawCutout(cr, `${hit.title.slice(0, 34)} (${hit.width}×${hit.height})`, false);
       } else {
         clearBox();
       }
     } else if (mode === "fullscreen") {
-      const s = dpr();
-      const hit = monitorAt(e.clientX * s + layout.virtualX, e.clientY * s + layout.virtualY);
+      const hit = monitorAtCss(e.clientX, e.clientY);
       if (hit) {
         const cr = physToCss(hit.x, hit.y, hit.width, hit.height);
-        drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`);
+        drawCutout(cr, `Display ${hit.index + 1} (${hit.width}×${hit.height})`, false);
       }
     }
   });
 
   window.addEventListener("mouseup", (e) => {
-    if (!dragging || mode !== "region") return;
-    dragging = false;
-    const x = Math.min(startX, e.clientX);
-    const y = Math.min(startY, e.clientY);
-    const w = Math.abs(e.clientX - startX);
-    const h = Math.abs(e.clientY - startY);
-    if (w < 16 || h < 16) {
-      clearBox();
-      return;
+    if (!dragOp) return;
+    const op = dragOp;
+    dragOp = null;
+
+    if (op.kind === "draw") {
+      const x = Math.min(op.startX, e.clientX);
+      const y = Math.min(op.startY, e.clientY);
+      const w = Math.abs(e.clientX - op.startX);
+      const h = Math.abs(e.clientY - op.startY);
+      if (w < 16 || h < 16) {
+        clearBox();
+        return;
+      }
+      invoke("confirm_selection", { rect: cssToPhys({ x, y, w, h }) });
+    } else if (op.kind === "draw-ratio" && curRect) {
+      if (curRect.w < 36 || curRect.h < 36) {
+        selectRatioPreset(activeRatioKey);
+      } else {
+        drawCutout(curRect, null, true);
+      }
     }
-    const phys = cssToPhys({ x, y, w, h });
-    invoke("confirm_selection", { rect: phys });
   });
 
   window.addEventListener("keydown", (e) => {
     if (e.key === "Escape") {
-      dragging = false;
+      if (!ratioMenu.classList.contains("hidden")) {
+        closeRatioMenu();
+        return;
+      }
+      dragOp = null;
       clearBox();
       invoke("cancel_selection");
+    } else if (e.key === "Enter" && mode === "ratio" && curRect) {
+      e.preventDefault();
+      confirmCurrentRatioBox();
     }
   });
 
