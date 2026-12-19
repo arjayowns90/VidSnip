@@ -1,4 +1,6 @@
 use crate::audio::{start_wasapi_capture, AudioSource, WasapiCaptureHandle};
+#[cfg(windows)]
+use crate::dxgi_cap::{spawn_dxgi_pipe, DxgiPipeHandle};
 use crate::monitors::CaptureTarget;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -230,8 +232,7 @@ pub fn choose_encoder_for_size<'a>(detected: &'a str, width: u32, height: u32) -
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CaptureBackend {
-    GfxCaptureHdr,
-    GfxCaptureSdr,
+    DxgiNative,
     DdaHdr,
     DdaSdr,
     GdiGrab,
@@ -279,6 +280,9 @@ pub struct ActiveRecording {
     pub segments: Vec<RecordedSegment>,
     pub current_video_path: Option<PathBuf>,
     pub current_child: Option<Child>,
+    #[cfg(windows)]
+    current_dxgi: Option<DxgiPipeHandle>,
+    current_audio_t0: Option<Instant>,
     pub current_pc_audio: Option<WasapiCaptureHandle>,
     pub current_mic_audio: Option<WasapiCaptureHandle>,
     current_progress: Option<Arc<Mutex<ProgressSync>>>,
@@ -328,6 +332,9 @@ impl ActiveRecording {
             segments: Vec::new(),
             current_video_path: None,
             current_child: None,
+            #[cfg(windows)]
+            current_dxgi: None,
+            current_audio_t0: None,
             current_pc_audio: None,
             current_mic_audio: None,
             current_progress: None,
@@ -413,20 +420,19 @@ vec4 hook() {{\n\
             self.mic_audio_enabled = true;
         }
 
-        // Single-monitor capture prefers Windows.Graphics.Capture (`gfxcapture`) for 100% clean
-        // transparent hardware cursor rendering (avoids ddagrab's black/white cursor box bug!) and
-        // native 16-bit scRGB HDR tone-mapping, falling back cleanly to ddagrab -> gdigrab.
+        // Single-monitor capture prefers our native Rust DXGI Desktop Duplication (`DuplicateOutput1`)
+        // ported from 2cord: ZERO Windows 10 yellow border, ZERO black box around cursor, and exact
+        // 2cord HDR-to-SDR tone-mapping! Falls back cleanly to ddagrab -> gdigrab (never WGC on Win10).
         let backends: &[CaptureBackend] = if !self.target.spans_multiple_monitors && self.target.hdr_enabled {
             &[
-                CaptureBackend::GfxCaptureHdr,
+                CaptureBackend::DxgiNative,
                 CaptureBackend::DdaHdr,
-                CaptureBackend::GfxCaptureSdr,
                 CaptureBackend::DdaSdr,
                 CaptureBackend::GdiGrab,
             ]
         } else if !self.target.spans_multiple_monitors {
             &[
-                CaptureBackend::GfxCaptureSdr,
+                CaptureBackend::DxgiNative,
                 CaptureBackend::DdaSdr,
                 CaptureBackend::GdiGrab,
             ]
@@ -441,10 +447,29 @@ vec4 hook() {{\n\
             vec![primary_enc, "libx264"]
         };
 
+        #[cfg(windows)]
+        let mut dxgi_handle: Option<DxgiPipeHandle> = None;
+
         let mut spawned: Result<(Child, Arc<Mutex<ProgressSync>>, JoinHandle<()>), String> =
             Err("No capture backend succeeded.".to_string());
         'outer: for &enc in &encoders {
             for &backend in backends {
+                if backend == CaptureBackend::DxgiNative {
+                    #[cfg(windows)]
+                    match self.spawn_dxgi_ffmpeg_segment(&seg_path, enc, audio_t0) {
+                        Ok((c, dx, ps, pt)) => {
+                            dxgi_handle = Some(dx);
+                            spawned = Ok((c, ps, pt));
+                            break 'outer;
+                        }
+                        Err(e) => {
+                            spawned = Err(e);
+                            continue;
+                        }
+                    }
+                    #[cfg(not(windows))]
+                    continue;
+                }
                 match self.spawn_ffmpeg_segment(&seg_path, backend, enc, audio_t0) {
                     Ok(v) => {
                         spawned = Ok(v);
@@ -472,12 +497,186 @@ vec4 hook() {{\n\
 
         self.current_video_path = Some(seg_path);
         self.current_child = Some(child);
+        #[cfg(windows)]
+        {
+            self.current_dxgi = dxgi_handle;
+        }
+        self.current_audio_t0 = Some(audio_t0);
         self.current_pc_audio = pc_handle;
         self.current_mic_audio = mic_handle;
         self.current_progress = Some(progress_sync);
         self.current_progress_thread = Some(progress_thread);
         self.segment_started_at = Some(Instant::now());
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn spawn_dxgi_ffmpeg_segment(
+        &self,
+        out_path: &Path,
+        encoder: &str,
+        audio_t0: Instant,
+    ) -> Result<(Child, DxgiPipeHandle, Arc<Mutex<ProgressSync>>, JoinHandle<()>), String> {
+        let mut cmd = hidden_command(&self.ffmpeg);
+        cmd.args([
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-y",
+            "-progress",
+            "pipe:1",
+            "-stats_period",
+            "0.05",
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            "nv12",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-color_range",
+            "tv",
+            "-video_size",
+            &format!("{}x{}", self.target.width, self.target.height),
+            "-framerate",
+            &self.fps.to_string(),
+            "-i",
+            "pipe:0",
+        ]);
+
+        Self::apply_encoder_args(&mut cmd, encoder, self.fps);
+        cmd.arg(out_path);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("Failed to start FFmpeg NV12 pipe: {e}"))?;
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| "FFmpeg stdin pipe unavailable".to_string())?;
+
+        let dxgi = match spawn_dxgi_pipe(self.target.clone(), self.fps, stdin) {
+            Ok(h) => h,
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(e);
+            }
+        };
+
+        let (progress_sync, progress_thread, first_frame_seen) =
+            Self::spawn_progress_reader(&mut child, audio_t0)?;
+
+        // Wait briefly to verify FFmpeg accepted the encoder + first NV12 frame cleanly.
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if let Ok(Some(status)) = child.try_wait() {
+                dxgi.stop();
+                let _ = progress_thread.join();
+                let mut err_msg = String::new();
+                if let Some(mut se) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = se.read_to_string(&mut err_msg);
+                }
+                return Err(format!(
+                    "FFmpeg NV12 encoder exited ({status}): {}",
+                    err_msg.trim()
+                ));
+            }
+            if first_frame_seen.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        Ok((child, dxgi, progress_sync, progress_thread))
+    }
+
+    fn apply_encoder_args(cmd: &mut Command, encoder: &str, fps: u32) {
+        match encoder {
+            "h264_amf" => {
+                cmd.args([
+                    "-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "balanced",
+                    "-rc", "vbr_peak", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
+                ]);
+            }
+            "h264_nvenc" => {
+                cmd.args([
+                    "-c:v", "h264_nvenc", "-preset", "p4", "-bf", "0", "-rc", "vbr",
+                    "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
+                ]);
+            }
+            "h264_qsv" => {
+                cmd.args([
+                    "-c:v", "h264_qsv", "-preset", "veryfast", "-bf", "0",
+                    "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
+                ]);
+            }
+            _ => {
+                cmd.args([
+                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23",
+                    "-maxrate", "10M", "-bufsize", "16M",
+                ]);
+            }
+        }
+        cmd.args([
+            "-pix_fmt",
+            "yuv420p",
+            "-color_primaries",
+            "bt709",
+            "-color_trc",
+            "bt709",
+            "-colorspace",
+            "bt709",
+            "-r",
+            &fps.to_string(),
+        ]);
+    }
+
+    fn spawn_progress_reader(
+        child: &mut Child,
+        audio_t0: Instant,
+    ) -> Result<(Arc<Mutex<ProgressSync>>, JoinHandle<()>, Arc<AtomicBool>), String> {
+        let progress_sync = Arc::new(Mutex::new(ProgressSync::default()));
+        let first_frame_seen = Arc::new(AtomicBool::new(false));
+        let sync_clone = progress_sync.clone();
+        let seen_clone = first_frame_seen.clone();
+        let stdout = child.stdout.take();
+
+        let progress_thread = std::thread::Builder::new()
+            .name("vidsnip-ffprog".into())
+            .spawn(move || {
+                let Some(out) = stdout else { return };
+                let reader = BufReader::new(out);
+                for line in reader.lines().map_while(Result::ok) {
+                    if let Some(val) = line.strip_prefix("out_time_us=") {
+                        if let Ok(us) = val.trim().parse::<i64>() {
+                            if us > 0 {
+                                let now = Instant::now();
+                                let wall_sec = now.saturating_duration_since(audio_t0).as_secs_f64();
+                                let raw_offset = (wall_sec - (us as f64 / 1_000_000.0)).max(0.0);
+                                if let Ok(mut g) = sync_clone.lock() {
+                                    g.min_offset_sec = Some(match g.min_offset_sec {
+                                        Some(prev) => prev.min(raw_offset),
+                                        None => raw_offset,
+                                    });
+                                }
+                                seen_clone.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn progress reader: {e}"))?;
+
+        Ok((progress_sync, progress_thread, first_frame_seen))
     }
 
     fn spawn_ffmpeg_segment(
@@ -499,43 +698,8 @@ vec4 hook() {{\n\
             "0.02",
         ]);
 
-        let gfx_src_sel = if self.target.hmonitor != 0 {
-            format!("hmonitor={}", self.target.hmonitor)
-        } else {
-            format!("monitor_idx={}", self.target.output_idx)
-        };
-        let crop_l = self.target.local_x;
-        let crop_t = self.target.local_y;
-        let crop_r = self
-            .target
-            .monitor_width
-            .saturating_sub(self.target.local_x.saturating_add(self.target.width));
-        let crop_b = self
-            .target
-            .monitor_height
-            .saturating_sub(self.target.local_y.saturating_add(self.target.height));
-        let gfx_crop = if crop_l > 0 || crop_t > 0 || crop_r > 0 || crop_b > 0 {
-            format!(":crop_left={crop_l}:crop_top={crop_t}:crop_right={crop_r}:crop_bottom={crop_b}")
-        } else {
-            String::new()
-        };
-
         match backend {
-            CaptureBackend::GfxCaptureHdr => {
-                let shader_esc = self.write_hdr_shader()?;
-                let filter = format!(
-                    "gfxcapture={gfx_src_sel}:max_framerate={}:output_fmt=rgbaf16:capture_cursor=1:capture_border=0:display_border=0{gfx_crop},hwdownload,format=rgbaf16le,libplacebo=custom_shader_path='{shader_esc}':colorspace=bt709:color_primaries=bt709:color_trc=linear:range=tv:tonemapping=clip:format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-                    self.fps
-                );
-                cmd.args(["-filter_complex", &filter]);
-            }
-            CaptureBackend::GfxCaptureSdr => {
-                let filter = format!(
-                    "gfxcapture={gfx_src_sel}:max_framerate={}:output_fmt=bgra:capture_cursor=1:capture_border=0:display_border=0{gfx_crop},hwdownload,format=bgra,format=yuv420p,setparams=color_primaries=bt709:color_trc=bt709:colorspace=bt709:range=tv",
-                    self.fps
-                );
-                cmd.args(["-filter_complex", &filter]);
-            }
+            CaptureBackend::DxgiNative => unreachable!(),
             CaptureBackend::DdaHdr => {
                 let shader_esc = self.write_hdr_shader()?;
                 let filter = format!(
@@ -583,45 +747,7 @@ vec4 hook() {{\n\
             }
         }
 
-        match encoder {
-            "h264_amf" => {
-                cmd.args([
-                    "-c:v", "h264_amf", "-usage", "lowlatency", "-quality", "balanced",
-                    "-rc", "vbr_peak", "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
-                ]);
-            }
-            "h264_nvenc" => {
-                cmd.args([
-                    "-c:v", "h264_nvenc", "-preset", "p4", "-bf", "0", "-rc", "vbr",
-                    "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
-                ]);
-            }
-            "h264_qsv" => {
-                cmd.args([
-                    "-c:v", "h264_qsv", "-preset", "veryfast", "-bf", "0",
-                    "-b:v", "8M", "-maxrate", "12M", "-bufsize", "16M",
-                ]);
-            }
-            _ => {
-                cmd.args([
-                    "-c:v", "libx264", "-preset", "ultrafast", "-tune", "zerolatency", "-crf", "23",
-                    "-maxrate", "10M", "-bufsize", "16M",
-                ]);
-            }
-        }
-
-        cmd.args([
-            "-pix_fmt",
-            "yuv420p",
-            "-color_primaries",
-            "bt709",
-            "-color_trc",
-            "bt709",
-            "-colorspace",
-            "bt709",
-            "-r",
-            &self.fps.to_string(),
-        ]);
+        Self::apply_encoder_args(&mut cmd, encoder, self.fps);
         cmd.arg(out_path);
         cmd.stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -631,37 +757,8 @@ vec4 hook() {{\n\
             .spawn()
             .map_err(|e| format!("Failed to start FFmpeg capture: {e}"))?;
 
-        let progress_sync = Arc::new(Mutex::new(ProgressSync::default()));
-        let first_frame_seen = Arc::new(AtomicBool::new(false));
-        let sync_clone = progress_sync.clone();
-        let seen_clone = first_frame_seen.clone();
-        let stdout = child.stdout.take();
-
-        let progress_thread = std::thread::Builder::new()
-            .name("vidsnip-ffprog".into())
-            .spawn(move || {
-                let Some(out) = stdout else { return };
-                let reader = BufReader::new(out);
-                for line in reader.lines().map_while(Result::ok) {
-                    if let Some(val) = line.strip_prefix("out_time_us=") {
-                        if let Ok(us) = val.trim().parse::<i64>() {
-                            if us > 0 {
-                                let now = Instant::now();
-                                let wall_sec = now.saturating_duration_since(audio_t0).as_secs_f64();
-                                let raw_offset = (wall_sec - (us as f64 / 1_000_000.0)).max(0.0);
-                                if let Ok(mut g) = sync_clone.lock() {
-                                    g.min_offset_sec = Some(match g.min_offset_sec {
-                                        Some(prev) => prev.min(raw_offset),
-                                        None => raw_offset,
-                                    });
-                                }
-                                seen_clone.store(true, Ordering::SeqCst);
-                            }
-                        }
-                    }
-                }
-            })
-            .map_err(|e| format!("Failed to spawn progress reader: {e}"))?;
+        let (progress_sync, progress_thread, first_frame_seen) =
+            Self::spawn_progress_reader(&mut child, audio_t0)?;
 
         // Wait on real observable state: FFmpeg finishes initializing ddagrab + libplacebo + encoder
         // and emits its first real encoded frame (out_time_us > 0), OR exits immediately on error.
@@ -697,7 +794,20 @@ vec4 hook() {{\n\
         if let Some(t0) = self.segment_started_at.take() {
             self.elapsed_before_pause += t0.elapsed();
         }
-        // Stop FFmpeg FIRST so all queued video frames flush to disk while WASAPI still covers the tail!
+        // If native DXGI pipe is running, stop it FIRST — closing FFmpeg's stdin sends clean EOF
+        // so FFmpeg flushes every single frame cleanly with zero polling delay!
+        #[cfg(windows)]
+        let dxgi_first_frame = if let Some(dx) = self.current_dxgi.take() {
+            let t0 = dx.first_frame_at.lock().ok().and_then(|g| *g);
+            dx.stop();
+            t0
+        } else {
+            None
+        };
+        #[cfg(not(windows))]
+        let dxgi_first_frame: Option<Instant> = None;
+
+        // Stop FFmpeg (or wait for EOF flush if DXGI pipe already closed stdin)
         if let Some(mut child) = self.current_child.take() {
             if let Some(mut stdin) = child.stdin.take() {
                 let _ = stdin.write_all(b"q\n");
@@ -708,7 +818,7 @@ vec4 hook() {{\n\
                 match child.try_wait() {
                     Ok(Some(_)) => break,
                     Ok(None) if Instant::now() < deadline => {
-                        std::thread::sleep(Duration::from_millis(25));
+                        std::thread::sleep(Duration::from_millis(20));
                     }
                     _ => {
                         let _ = child.kill();
@@ -718,12 +828,13 @@ vec4 hook() {{\n\
                 }
             }
         }
-        // Stop WASAPI immediately after FFmpeg exits, then collect the exact measured head offset.
+        // Stop WASAPI immediately after FFmpeg exits, then collect exact head offset.
         let pc_wav = self.current_pc_audio.take().and_then(|h| h.stop().ok());
         let mic_wav = self.current_mic_audio.take().and_then(|h| h.stop().ok());
         if let Some(t) = self.current_progress_thread.take() {
             let _ = t.join();
         }
+        let audio_t0 = self.current_audio_t0.take();
         let min_offset = self
             .current_progress
             .take()
@@ -732,7 +843,17 @@ vec4 hook() {{\n\
         if let Some(video_path) = self.current_video_path.take() {
             let ref_wav = pc_wav.as_ref().or(mic_wav.as_ref());
             let wav_dur = ref_wav.and_then(|w| probe_duration(&self.ffmpeg, w));
-            let audio_head_offset_sec = compute_audio_head_offset(min_offset, wav_dur);
+            // For native DXGI pipe we know the EXACT wall-clock instant video frame #0 was grabbed!
+            let audio_head_offset_sec = if let (Some(a0), Some(v0)) = (audio_t0, dxgi_first_frame) {
+                let exact = v0.saturating_duration_since(a0).as_secs_f64();
+                if let Some(wd) = wav_dur {
+                    exact.min((wd - 0.05).max(0.0))
+                } else {
+                    exact
+                }
+            } else {
+                compute_audio_head_offset(min_offset, wav_dur)
+            };
             self.segments.push(RecordedSegment {
                 video_path,
                 pc_wav,

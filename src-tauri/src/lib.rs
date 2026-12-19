@@ -1,5 +1,6 @@
 pub mod audio;
 pub mod clipboard;
+pub mod dxgi_cap;
 pub mod hotkey;
 pub mod monitors;
 pub mod recorder;
