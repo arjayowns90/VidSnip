@@ -100,46 +100,9 @@ fn place_toolbar_outside(
             return (x, y, false);
         }
     }
-    // 5. Full-monitor capture: keep Ready bar right at top-center of the selected monitor!
-    //    Only once Record is clicked does it park on an adjacent monitor (or hide on single-monitor).
+    // 5. Full-monitor capture: keep Ready & Recording bar right at top-center of the selected monitor!
+    //    Its non-transparent rounded pill has WDA_EXCLUDEFROMCAPTURE so DuplicateOutput1 sees right through it.
     (ideal_x, my + 18, true)
-}
-
-/// Find a non-overlapping spot on an adjacent monitor to park live Pause/Stop controls while
-/// recording full screen on `target_idx`.
-fn find_adjacent_monitor_toolbar_pos(
-    norm: &Rect,
-    tb_w: i32,
-    tb_h: i32,
-    target_idx: u32,
-    monitors: &[MonitorInfo],
-) -> Option<(i32, i32)> {
-    let nw = norm.width as i32;
-    let nh = norm.height as i32;
-    for m in monitors {
-        if m.index == target_idx {
-            continue;
-        }
-        let omx = m.x;
-        let omy = m.y;
-        let omw = m.width as i32;
-        let omh = m.height as i32;
-        if omw < tb_w + 16 || omh < tb_h + 16 {
-            continue;
-        }
-        let x = if omx + omw <= norm.x {
-            (omx + omw - tb_w - 16).max(omx + 8)
-        } else if omx >= norm.x + nw {
-            omx + 16
-        } else {
-            (omx + (omw - tb_w) / 2).clamp(omx + 8, (omx + omw - tb_w - 8).max(omx + 8))
-        };
-        let y = omy + 18;
-        if !rects_overlap(x, y, tb_w, tb_h, norm.x, norm.y, nw, nh) {
-            return Some((x, y));
-        }
-    }
-    None
 }
 
 #[derive(Default)]
@@ -187,6 +150,34 @@ fn acquire_single_instance_mutex() -> bool {
 fn acquire_single_instance_mutex() -> bool {
     true
 }
+
+/// Apply native rounded-pill window region (`SetWindowRgn`) + true see-through capture exclusion
+/// (`WDA_EXCLUDEFROMCAPTURE = 0x11`) on the non-transparent toolbar window so DXGI DuplicateOutput1
+/// sees straight through the controls with ZERO play bar, ZERO black box, and ZERO yellow border!
+#[cfg(windows)]
+fn apply_see_through_pill(win: &tauri::WebviewWindow, logical_w: f64, logical_h: f64) {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, SetWindowRgn};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SetWindowDisplayAffinity, WDA_EXCLUDEFROMCAPTURE,
+    };
+
+    if let Ok(raw) = win.hwnd() {
+        let hwnd = HWND(raw.0);
+        let sf = win.scale_factor().unwrap_or(1.0);
+        let pw = (logical_w * sf).round().max(40.0) as i32;
+        let ph = (logical_h * sf).round().max(24.0) as i32;
+        let rad = (24.0 * sf).round() as i32;
+        unsafe {
+            let rgn = CreateRoundRectRgn(0, 0, pw + 1, ph + 1, rad, rad);
+            let _ = SetWindowRgn(hwnd, Some(rgn), true);
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn apply_see_through_pill(_win: &tauri::WebviewWindow, _logical_w: f64, _logical_h: f64) {}
 
 /// Apply WS_EX_TOOLWINDOW | WS_EX_TOPMOST (and optional WS_EX_NOACTIVATE) so clicking the desktop,
 /// taskbar, or any app behind the snip NEVER hides, minimizes, or buries the border/toolbar!
@@ -517,13 +508,14 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
         pin_topmost_no_activate(&bw);
     }
 
-    // Thin compact bar strictly OUTSIDE the selection box (same monitor -> adjacent monitor);
-    // only falls back to auto-hiding during recording on single-monitor full-screen captures!
+    // Place compact play bar cleanly near the selection (or top-center on full-screen).
+    // Because toolbar is a non-transparent rounded-region window with WDA_EXCLUDEFROMCAPTURE,
+    // DXGI DuplicateOutput1 sees straight through it — ZERO play bar, ZERO black box, ZERO yellow border!
     let opts = state.options.lock().unwrap().clone();
     if let Some(tb) = app.get_webview_window("toolbar") {
         let sf = tb.scale_factor().unwrap_or(1.0);
-        let tb_w = (700.0 * sf).round() as i32;
-        let tb_h = (56.0 * sf).round() as i32;
+        let tb_w = (620.0 * sf).round() as i32;
+        let tb_h = (44.0 * sf).round() as i32;
 
         let (tb_x, tb_y, overlaps) =
             place_toolbar_outside(&norm, tb_w, tb_h, target.output_idx, &layout.monitors);
@@ -532,7 +524,7 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
             .store(overlaps, Ordering::SeqCst);
 
         let _ = tb.set_position(PhysicalPosition::new(tb_x, tb_y));
-        let _ = tb.set_size(LogicalSize::new(700.0, 56.0));
+        let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
         let _ = app.emit(
             "toolbar-ready",
             serde_json::json!({
@@ -541,8 +533,9 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
             }),
         );
         let _ = tb.show();
-        let _ = tb.set_size(LogicalSize::new(700.0, 56.0));
+        let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
         apply_floating_tool_style(&tb, false);
+        apply_see_through_pill(&tb, 620.0, 44.0);
         pin_topmost_no_activate(&tb);
         let _ = tb.set_focus();
     }
@@ -553,6 +546,22 @@ fn confirm_selection(app: AppHandle, state: State<AppState>, rect: Rect) -> Resu
 #[tauri::command]
 fn start_new_snip(app: AppHandle) {
     handle_hotkey(&app);
+}
+
+#[tauri::command]
+fn resize_toolbar(app: AppHandle, width: f64, height: f64) {
+    if let Some(tb) = app.get_webview_window("toolbar") {
+        let sf = tb.scale_factor().unwrap_or(1.0);
+        let new_pw = (width * sf).round() as i32;
+        if let (Ok(pos), Ok(size)) = (tb.outer_position(), tb.outer_size()) {
+            let center_x = pos.x + (size.width as i32) / 2;
+            let new_x = center_x - new_pw / 2;
+            let _ = tb.set_position(PhysicalPosition::new(new_x, pos.y));
+        }
+        let _ = tb.set_size(LogicalSize::new(width, height));
+        apply_see_through_pill(&tb, width, height);
+        pin_topmost_no_activate(&tb);
+    }
 }
 
 #[tauri::command]
@@ -594,35 +603,16 @@ async fn start_recording(
     let pc = options.pc_audio;
     let mic = options.mic_audio;
 
-    // If the toolbar overlaps the capture area (full-screen capture), move live Pause/Stop controls
-    // onto an adjacent monitor if one exists (zero UI in capture!), else hide until Win+Shift+R.
-    let overlaps_capture = state.toolbar_overlaps_capture.load(Ordering::SeqCst);
-    let mut moved_to_adjacent = false;
-    let mut hid_for_fullscreen = false;
-    let mut prev_tb_pos: Option<(i32, i32)> = None;
-    if overlaps_capture {
+    // Toolbar stays RIGHT IN PLACE on screen — its non-transparent rounded pill has
+    // WDA_EXCLUDEFROMCAPTURE so DuplicateOutput1 sees straight through it (zero bar, zero black box!).
+    // On full-screen captures, hide only the transparent border window so its edges don't intrude.
+    if state.toolbar_overlaps_capture.load(Ordering::SeqCst) {
         if let Some(bw) = app.get_webview_window("border") {
             let _ = bw.hide();
         }
-        if let Some(tb) = app.get_webview_window("toolbar") {
-            let sf = tb.scale_factor().unwrap_or(1.0);
-            let tb_w = (700.0 * sf).round() as i32;
-            let tb_h = (56.0 * sf).round() as i32;
-            if let Ok(p) = tb.outer_position() {
-                prev_tb_pos = Some((p.x, p.y));
-            }
-            if let Some((ax, ay)) =
-                find_adjacent_monitor_toolbar_pos(&rect, tb_w, tb_h, target.output_idx, &layout.monitors)
-            {
-                let _ = tb.set_position(PhysicalPosition::new(ax, ay));
-                pin_topmost_no_activate(&tb);
-                moved_to_adjacent = true;
-            } else {
-                let _ = tb.hide();
-                hid_for_fullscreen = true;
-            }
-        }
-        std::thread::sleep(Duration::from_millis(60));
+    }
+    if let Some(tb) = app.get_webview_window("toolbar") {
+        apply_see_through_pill(&tb, 340.0, 44.0);
     }
 
     // Run DXGI / FFmpeg / WASAPI startup off the main UI thread so the bar responds instantaneously!
@@ -635,21 +625,9 @@ async fn start_recording(
         Ok(r) => r,
         Err(e) => {
             log_line(&format!("start_recording: ERROR {e}"));
-            // Never leave the user stranded with a vanished/displaced UI if startup fails!
-            if overlaps_capture {
-                if let Some(bw) = app.get_webview_window("border") {
-                    let _ = bw.show();
-                    pin_topmost_no_activate(&bw);
-                }
-                if let Some(tb) = app.get_webview_window("toolbar") {
-                    if moved_to_adjacent {
-                        if let Some((px, py)) = prev_tb_pos {
-                            let _ = tb.set_position(PhysicalPosition::new(px, py));
-                        }
-                    }
-                    let _ = tb.show();
-                    pin_topmost_no_activate(&tb);
-                }
+            if let Some(tb) = app.get_webview_window("toolbar") {
+                let _ = tb.show();
+                pin_topmost_no_activate(&tb);
             }
             show_toast(&app, "Could not start recording", &e, true);
             return Err(e);
@@ -661,15 +639,6 @@ async fn start_recording(
         rec.encoder, rec.pc_audio_enabled, rec.mic_audio_enabled
     ));
     *state.active.lock().unwrap() = Some(rec);
-
-    if hid_for_fullscreen {
-        show_toast(
-            &app,
-            "Recording full screen",
-            "Press Win + Shift + R to stop & copy",
-            false,
-        );
-    }
 
     let _ = app.emit(
         "border-state",
@@ -742,7 +711,9 @@ pub fn run() {
         return;
     }
 
-    if !acquire_single_instance_mutex() {
+    let verify_seethrough = std::env::args().any(|a| a == "--verify-seethrough");
+
+    if !verify_seethrough && !acquire_single_instance_mutex() {
         return;
     }
 
@@ -766,13 +737,40 @@ pub fn run() {
             cancel_selection,
             confirm_selection,
             start_new_snip,
+            resize_toolbar,
             set_clip_options,
             start_recording,
             toggle_pause,
             stop_recording,
             discard_recording,
         ])
-        .setup(|app| {
+        .setup(move |app| {
+            if verify_seethrough {
+                let handle = app.handle().clone();
+                if let Some(tb) = app.get_webview_window("toolbar") {
+                    let _ = tb.set_position(PhysicalPosition::new(1700, 420));
+                    let _ = tb.set_size(LogicalSize::new(620.0, 44.0));
+                    let _ = tb.show();
+                    apply_floating_tool_style(&tb, false);
+                    apply_see_through_pill(&tb, 620.0, 44.0);
+                    pin_topmost_no_activate(&tb);
+                }
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(500));
+                    let layout = query_desktop_layout();
+                    let sel = Rect { x: 1620, y: 380, width: 780, height: 130 };
+                    if let Ok(target) = resolve_capture_target(&sel, &layout.monitors) {
+                        if let Ok(rec) = ActiveRecording::start(target, 30, false, false) {
+                            std::thread::sleep(Duration::from_millis(450));
+                            if let Ok(mp4) = rec.finish() {
+                                println!("VERIFY_MP4={}", mp4.path);
+                            }
+                        }
+                    }
+                    handle.exit(0);
+                });
+                return Ok(());
+            }
             // Lightweight topmost heartbeat: whenever border/toolbar are visible, keep them pinned
             // above any clicked app or video player behind the snip without stealing focus!
             let pin_app = app.handle().clone();
@@ -807,7 +805,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fullscreen_ready_bar_stays_on_selected_monitor_and_recording_spills_to_adjacent() {
+    fn fullscreen_bar_stays_at_top_center_of_selected_monitor() {
         let mons = vec![
             MonitorInfo {
                 index: 0, hmonitor: 1, name: "DISPLAY1".into(),
@@ -821,15 +819,10 @@ mod tests {
             },
         ];
         let full = Rect { x: 0, y: 0, width: 5120, height: 1440 };
-        // Ready bar stays right at top-center of DISPLAY1 so user sees Record controls immediately!
-        let (rx, ry, overlaps) = place_toolbar_outside(&full, 700, 56, 0, &mons);
+        let (rx, ry, overlaps) = place_toolbar_outside(&full, 620, 44, 0, &mons);
         assert!(overlaps);
-        assert_eq!(rx, (5120 - 700) / 2);
+        assert_eq!(rx, (5120 - 620) / 2);
         assert_eq!(ry, 18);
-        // Once Record is clicked, live Pause/Stop controls park cleanly on DISPLAY2 near shared edge!
-        let (ax, ay) = find_adjacent_monitor_toolbar_pos(&full, 700, 56, 0, &mons).unwrap();
-        assert!(ax >= -1080 && ax + 700 <= 0, "expected adjacent toolbar inside DISPLAY2, got x={ax}");
-        assert_eq!(ay, 18);
     }
 
     #[test]

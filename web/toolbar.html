@@ -7,19 +7,17 @@
   * { box-sizing: border-box; user-select: none; margin: 0; padding: 0; }
   html, body {
     width: 100%; height: 100%; overflow: hidden;
-    background: transparent;
+    background: #10131b;
     font-family: "Segoe UI Variable", "Segoe UI", system-ui, sans-serif;
     color: #f8fafc;
     display: flex; align-items: center; justify-content: center;
   }
   #bar {
-    display: inline-flex; align-items: center; gap: 8px;
-    height: 44px; padding: 0 12px;
-    max-width: calc(100vw - 12px);
-    background: rgba(16, 19, 27, 0.96);
-    border: 1px solid rgba(255, 255, 255, 0.18);
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; height: 44px; padding: 0 12px;
+    background: #10131b;
+    border: 1px solid rgba(255, 255, 255, 0.22);
     border-radius: 12px;
-    box-shadow: 0 6px 20px rgba(0, 0, 0, 0.55);
     white-space: nowrap;
   }
   .group {
@@ -160,12 +158,22 @@
   const recTimer = document.getElementById("rec-timer");
   const errEl = document.getElementById("err");
 
+  const VIEW_WIDTHS = {
+    ready: 620,
+    starting: 136,
+    rec: 340,
+    save: 146,
+    err: 440,
+  };
+
   function setView(v) {
     gReady.classList.toggle("hidden", v !== "ready");
     gStarting.classList.toggle("hidden", v !== "starting");
     gRec.classList.toggle("hidden", v !== "rec");
     gSave.classList.toggle("hidden", v !== "save");
     gErr.classList.toggle("hidden", v !== "err");
+    const w = VIEW_WIDTHS[v] || 620;
+    invoke("resize_toolbar", { width: w, height: 44 }).catch(() => {});
   }
 
   function showErr(m) {
